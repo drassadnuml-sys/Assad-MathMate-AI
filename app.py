@@ -88,7 +88,7 @@ WIDE = {"width": "stretch"} if _new_width_api() else {"use_container_width": Tru
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
-SUBJECTS = ["Calculus", "Linear Algebra", "Discrete Math", "Probability", "Statistics"]
+SUBJECTS = ["Calculus", "Linear Algebra", "Discrete Math", "Probability", "Statistics", "Numerical Methods"]
 FALLBACK_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant"]
 NON_CHAT_HINTS = ("whisper", "guard", "tts", "playai", "orpheus", "distil", "compound")
 CHUNK_CHARS = 6000
@@ -112,20 +112,35 @@ def cfg(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
 
+TOPIC_COLS = ["Subject", "Topic", "Confidence", "Importance", "Exam date"]
+
+
+def normalize_topics(df: pd.DataFrame) -> pd.DataFrame:
+    """Make sure the topics table has every column with the right type (also for older saved files)."""
+    df = df.copy()
+    for col, default in (("Subject", "Other"), ("Topic", ""), ("Confidence", "Okay"), ("Importance", "Medium"),
+                         ("Exam date", None)):
+        if col not in df.columns:
+            df[col] = default
+    df["Exam date"] = pd.to_datetime(df["Exam date"], errors="coerce").dt.date
+    df["Exam date"] = pd.to_datetime(df["Exam date"], errors="coerce")
+    return df[TOPIC_COLS].reset_index(drop=True)
+
+
 def init_state() -> None:
     defaults = {
         "topics_df": pd.DataFrame(
             [
-                ["Calculus", "Limits & continuity", "Okay"],
-                ["Calculus", "Integration techniques", "Weak"],
-                ["Linear Algebra", "Eigenvalues & eigenvectors", "Weak"],
-                ["Discrete Math", "Combinatorics", "Okay"],
-                ["Probability", "Bayes' theorem", "Weak"],
-                ["Statistics", "Hypothesis testing", "Weak"],
-                ["Statistics", "Regression & correlation", "Okay"],
+                ["Calculus", "Limits & continuity", "Okay", "Medium", None],
+                ["Calculus", "Integration techniques", "Weak", "High", None],
+                ["Linear Algebra", "Eigenvalues & eigenvectors", "Weak", "High", None],
+                ["Discrete Math", "Combinatorics", "Okay", "Medium", None],
+                ["Probability", "Bayes' theorem", "Weak", "Medium", None],
+                ["Statistics", "Hypothesis testing", "Weak", "High", None],
+                ["Statistics", "Regression & correlation", "Okay", "Low", None],
             ],
-            columns=["Subject", "Topic", "Confidence"],
-        ),
+            columns=TOPIC_COLS,
+        ).pipe(normalize_topics),
         "topics_ver": 0,
         "plan": None,
         "plan_ver": 0,
@@ -339,7 +354,17 @@ def show_latex(s: str) -> None:
 # --------------------------------------------------------------------------- #
 # 🔊 Voice tutor: reads explanations aloud with the browser's free built-in voice
 # --------------------------------------------------------------------------- #
-import streamlit.components.v1 as components  # noqa: E402
+
+
+def embed_html(markup: str, height: int) -> None:
+    """Show a small HTML+JS widget. Uses st.iframe on new Streamlit (components.html is being removed), else the old API."""
+    if hasattr(st, "iframe"):
+        st.iframe(markup, height=height)
+    else:
+        import streamlit.components.v1 as components
+
+        components.html(markup, height=height)
+
 
 _SPOKEN_WORDS = {
     "int": " the integral of ", "iint": " the double integral of ", "sum": " the sum of ", "prod": " the product of ",
@@ -423,7 +448,7 @@ def voice_player(items: list, key: str, title: str = "Listen to the explanation"
     pref = json.dumps(["en-PK", "en-IN", "en-GB", "en-US", "en"] if roman_urdu else ["en-US", "en-GB", "en-IN", "en"])
     rows = min(len(items), 6)
     height = 112 + 31 * rows
-    components.html(f"""
+    embed_html(f"""
 <div id="vp" style="font-family:'Source Sans Pro',Arial,sans-serif;border:1px solid #d6e2f0;border-radius:10px;
      padding:10px 12px;background:#f5f9ff;color:#1a202c;font-size:14px">
   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -485,7 +510,7 @@ $('next').onclick = () => speak(Math.min(items.length - 1, cur + 1), false);
 if (synth && synth.onvoiceschanged !== undefined) synth.onvoiceschanged = () => {{}};
 window.addEventListener('pagehide', () => synth && synth.cancel());
 render();
-</script>""", height=height)
+</script>""", height)
 
 
 # --------------------------------------------------------------------------- #
@@ -555,7 +580,7 @@ def fix_math(text) -> str:
     return " ".join(out)
 
 
-_RAW_KEYS = {"math", "latex", "final_latex", "verify", "teach", "say", "intro_teach", "outro_teach",
+_RAW_KEYS = {"math", "latex", "final_latex", "verify", "teach", "say", "intro_teach", "outro_teach", "symbol",
              "intro", "outro", "expected", "expression", "matrix"}
 
 
@@ -577,6 +602,129 @@ def plain_label(text: str, n: int = 90) -> str:
     t = speakable(fix_math(text))
     return t if len(t) <= n else t[: n - 1].rsplit(" ", 1)[0] + "…"
 
+
+# --------------------------------------------------------------------------- #
+# ⌨️ Math keyboard: insert symbols / templates into a question box, with a live preview
+# --------------------------------------------------------------------------- #
+MATH_KEYS = {
+    "Basic": [("x²", "^2"), ("xⁿ", "^()"), ("√", "√()"), ("∛", "∛()"), ("a/b", "()/()"), ("( )", "()"), ("|x|", "|x|"),
+              ("π", "π"), ("e", "e"), ("∞", "∞"), ("±", "±"), ("×", "×"), ("÷", "÷"), ("·", "·"), ("=", " = "),
+              ("≤", " ≤ "), ("≥", " ≥ "), ("≠", " ≠ "), ("≈", " ≈ "), ("%", "%")],
+    "Calculus": [("d/dx", "d/dx ()"), ("dy/dx", "dy/dx"), ("d²/dx²", "d²/dx² ()"), ("∂/∂x", "∂/∂x ()"), ("f′(x)", "f'(x)"),
+                 ("∫", "∫ () dx"), ("∫ₐᵇ", "∫[a→b] () dx"), ("∬", "∬ () dA"), ("lim", "lim(x→a) ()"), ("→", "→"),
+                 ("Σ", "Σ(i=1 to n) ()"), ("Π", "Π(i=1 to n) ()"), ("sin", "sin()"), ("cos", "cos()"), ("tan", "tan()"),
+                 ("ln", "ln()"), ("log", "log()"), ("eˣ", "e^()"), ("∇", "∇"), ("dx", " dx")],
+    "Greek": [(g, g) for g in "αβγδΔθλμσΣρχφωεπτηΩ"],
+    "Linear Algebra": [("2×2 matrix", "[[a, b], [c, d]]"), ("3×3 matrix", "[[ , , ], [ , , ], [ , , ]]"), ("Aᵀ", "ᵀ"),
+                       ("A⁻¹", "⁻¹"), ("det", "det()"), ("rank", "rank()"), ("trace", "tr()"), ("‖v‖", "‖v‖"),
+                       ("⟨u,v⟩", "⟨u, v⟩"), ("u·v", " · "), ("u×v", " × "), ("λ", "λ"), ("I", "I"),
+                       ("eigen…", "eigenvalues of "), ("vector", "(x, y, z)")],
+    "Probability & Stats": [("P( )", "P()"), ("P(A|B)", "P(A|B)"), ("E[X]", "E[X]"), ("Var(X)", "Var(X)"), ("x̄", "x̄"),
+                            ("p̂", "p̂"), ("μ", "μ"), ("σ", "σ"), ("σ²", "σ²"), ("C(n,k)", "C(n, k)"), ("n!", "!"),
+                            ("N(μ,σ²)", "N(μ, σ²)"), ("Bin(n,p)", "Bin(n, p)"), ("Poisson(λ)", "Poisson(λ)"),
+                            ("χ²", "χ²"), ("α", "α"), ("H₀", "H₀"), ("H₁", "H₁"), ("≤", " ≤ "), ("~", " ~ ")],
+    "Sets & Logic": [(c, f" {c} ") for c in "∈∉⊂⊆∪∩∅∀∃¬∧∨→↔≡⊕"] + [("mod", " mod "), ("gcd", "gcd(, )"), ("|A|", "|A|")],
+    "Sub/superscripts": [(c, c) for c in ["²", "³", "⁴", "ⁿ", "⁻¹", "ᵀ", "₀", "₁", "₂", "₃", "ₙ", "ᵢ", "ⱼ"]],
+}
+
+_UNI2TEX = {"α": r"\alpha ", "β": r"\beta ", "γ": r"\gamma ", "δ": r"\delta ", "Δ": r"\Delta ", "θ": r"\theta ",
+            "λ": r"\lambda ", "μ": r"\mu ", "σ": r"\sigma ", "Σ": r"\Sigma ", "ρ": r"\rho ", "χ": r"\chi ", "φ": r"\varphi ",
+            "ω": r"\omega ", "Ω": r"\Omega ", "ε": r"\varepsilon ", "π": r"\pi ", "τ": r"\tau ", "η": r"\eta ",
+            "≤": r"\le ", "≥": r"\ge ", "≠": r"\ne ", "≈": r"\approx ", "±": r"\pm ", "×": r"\times ", "÷": r"\div ",
+            "·": r"\cdot ", "∞": r"\infty ", "→": r"\to ", "∂": r"\partial ", "∇": r"\nabla ", "∈": r"\in ",
+            "∉": r"\notin ", "⊂": r"\subset ", "⊆": r"\subseteq ", "∪": r"\cup ", "∩": r"\cap ", "∅": r"\emptyset ",
+            "∀": r"\forall ", "∃": r"\exists ", "¬": r"\neg ", "∧": r"\land ", "∨": r"\lor ", "↔": r"\leftrightarrow ",
+            "≡": r"\equiv ", "⊕": r"\oplus ", "‖": r"\| ", "⟨": r"\langle ", "⟩": r"\rangle ", "~": r"\sim ",
+            "²": "^{2}", "³": "^{3}", "⁴": "^{4}", "¹": "^{1}", "⁻": "^{-}", "ⁿ": "^{n}", "ᵀ": "^{T}", "₀": "_{0}", "₁": "_{1}", "₂": "_{2}",
+            "₃": "_{3}", "ₙ": "_{n}", "ᵢ": "_{i}", "ⱼ": "_{j}", "%": r"\%", "&": r"\&", "#": r"\#", "$": r"\$"}
+_TEX_FUNCS = ["arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "sin", "cos", "tan", "sec", "csc", "cot",
+              "ln", "log", "exp", "det", "lim", "max", "min", "gcd"]
+_MATH_WORDS = {"dx", "dy", "dt", "dz", "da", "tr", "var", "bin", "mod"}
+
+
+def typed_to_latex(text: str) -> str:
+    """Turn a typed question (with keyboard symbols) into LaTeX for a preview."""
+    t = str(text or "").replace("⁻¹", "^{-1}").replace("x\u0304", r"\bar{x}").replace("p\u0302", r"\hat{p}")
+    t = t.replace("x̄", r"\bar{x}").replace("p̂", r"\hat{p}").replace("∛", "cbrt")
+    # d(f)/dx and d(f)/(dx)  ->  derivative of f
+    t = re.sub(r"(?<![A-Za-z])d\s*\(([^()]*)\)\s*/\s*\(?\s*d\s*([a-z])\s*\)?", r"\\frac{d}{d\2}\\left(\1\\right)", t)
+    for a, b in ((r"d²/dx²", r"\frac{d^{2}}{dx^{2}}"), ("dy/dx", r"\frac{dy}{dx}"), ("d/dx", r"\frac{d}{dx}"),
+                 ("d/dt", r"\frac{d}{dt}"), ("∂/∂x", r"\frac{\partial}{\partial x}"), ("∂/∂y", r"\frac{\partial}{\partial y}")):
+        t = t.replace(a, b)
+    t = re.sub(r"∫\s*\[([^\]→]*)→([^\]]*)\]", r"\\int_{\1}^{\2}", t)
+    t = t.replace("∬", r"\iint ").replace("∫", r"\int ")
+    t = re.sub(r"Σ\s*\(\s*([^()]*?)\s+to\s+([^()]*?)\s*\)", r"\\sum_{\1}^{\2}", t)
+    t = re.sub(r"Π\s*\(\s*([^()]*?)\s+to\s+([^()]*?)\s*\)", r"\\prod_{\1}^{\2}", t)
+    t = re.sub(r"lim\s*\(\s*([^()→]*)→\s*([^()]*?)\s*\)", r"\\lim_{\1\\to \2}", t)
+
+    def matrix(m):
+        rows = re.findall(r"\[([^\[\]]*)\]", m.group(0))
+        return r"\begin{pmatrix}" + r"\\".join("\u0001".join(c.strip() or r"\ " for c in r.split(",")) for r in rows) + r"\end{pmatrix}"
+    t = re.sub(r"\[\s*\[[^\[\]]*\](?:\s*,\s*\[[^\[\]]*\])+\s*\]", matrix, t)
+    for _ in range(3):
+        t = re.sub(r"√\s*\(([^()]*)\)", r"\\sqrt{\1}", t)
+        t = re.sub(r"cbrt\s*\(([^()]*)\)", r"\\sqrt[3]{\1}", t)
+        t = re.sub(r"\(([^()]*)\)\s*/\s*\(([^()]*)\)", r"\\frac{\1}{\2}", t)
+        t = re.sub(r"\^\s*\(([^()]*)\)", r"^{\1}", t)
+    t = t.replace("√", r"\sqrt{}").replace("cbrt", r"\sqrt[3]{}")
+    t = "".join(_UNI2TEX.get(ch, ch) for ch in t).replace("\u0001", "&")
+    # plain words -> \text{...} so they keep their spaces; known functions -> \sin etc.
+    def word(m):
+        w = m.group(0)
+        if m.string[:m.start()].endswith(("\\begin{", "\\end{", "\\text{")):
+            return w
+        if w.lower() in _TEX_FUNCS:
+            return "\\" + w.lower() + " "
+        if w.lower() in _MATH_WORDS:
+            return w
+        return r"\text{" + w + " }"
+    t = re.sub(r"(?<![\\A-Za-z])[A-Za-z]{2,}(?![A-Za-z])", word, t)
+    t = re.sub(r"(\\text\{[^{}]*\})\s+", r"\1", t)
+    return t.strip()
+
+
+def _kb_insert(target: str, snippet: str) -> None:
+    cur = st.session_state.get(target, "") or ""
+    st.session_state.setdefault(f"{target}__undo", []).append(cur)
+    st.session_state[target] = cur + snippet
+
+
+def _kb_undo(target: str) -> None:
+    stack = st.session_state.get(f"{target}__undo", [])
+    if stack:
+        st.session_state[target] = stack.pop()
+
+
+def _kb_clear(target: str) -> None:
+    st.session_state.setdefault(f"{target}__undo", []).append(st.session_state.get(target, "") or "")
+    st.session_state[target] = ""
+
+
+def math_keyboard(target: str, expanded: bool = False) -> None:
+    """Symbol keyboard + live math preview for the text box with key `target`."""
+    with st.expander("⌨️ Math keyboard: derivatives, integrals, Σ, powers, √, Greek, matrices…", expanded=expanded):
+        cat = st.radio("Keys", list(MATH_KEYS), horizontal=True, key=f"kbcat_{target}", label_visibility="collapsed")
+        keys = MATH_KEYS[cat]
+        per_row = 10
+        for r0 in range(0, len(keys), per_row):
+            cols = st.columns(per_row)
+            for j, (label, snippet) in enumerate(keys[r0:r0 + per_row]):
+                cols[j].button(label, key=f"kb_{target}_{cat}_{r0 + j}", on_click=_kb_insert, args=(target, snippet),
+                               help=f"Insert {snippet.strip() or label}")
+        c1, c2, c3 = st.columns([1, 1, 4])
+        c1.button("↩️ Undo", key=f"kbundo_{target}", on_click=_kb_undo, args=(target,))
+        c2.button("🧹 Clear", key=f"kbclear_{target}", on_click=_kb_clear, args=(target,))
+        c3.caption("Keys are added at the end of your text; fill in the empty ( ). Typing works too, e.g. "
+                   "`d/dx (sin x)`, `∫[0→1] x² dx`, `Σ(i=1 to n) i²`, `P(X ≤ 3), X ~ Bin(10, 0.4)`.")
+    text = st.session_state.get(target, "") or ""
+    if text.strip():
+        with st.container(border=True):
+            st.caption("👁️ Preview of your question")
+            for line in [l for l in text.splitlines() if l.strip()][:8]:
+                try:
+                    st.latex(typed_to_latex(line))
+                except Exception:
+                    st.markdown(line)
 
 # --------------------------------------------------------------------------- #
 # Safe SymPy parsing + verification engine
@@ -880,6 +1028,11 @@ def render_quiz(qs: list, key: str, source: str, late_check=None) -> None:
         for t in wrong_topics:
             if t not in st.session_state.weak_topics:
                 st.session_state.weak_topics.append(t)
+        stats_by_topic = st.session_state.setdefault("topic_stats", {})
+        for q, c in zip(qs, correct):
+            rec = stats_by_topic.setdefault(q["topic"], {"correct": 0, "total": 0})
+            rec["total"] += 1
+            rec["correct"] += int(bool(c))
     res = st.session_state.get(res_key)
     if not res:
         return
@@ -898,6 +1051,47 @@ def render_quiz(qs: list, key: str, source: str, late_check=None) -> None:
             st.markdown(f"Your answer: **{'ABCD'[pick] + '. ' + q['options'][pick] if pick is not None else 'not answered'}**")
             st.markdown(f"Correct: **{'ABCD'[q['answer_index']]}. {q['options'][q['answer_index']]}**")
             st.markdown(q["explanation"])
+
+
+# --------------------------------------------------------------------------- #
+# Topic scores (from quizzes / diagnostic tests) and quick navigation
+# --------------------------------------------------------------------------- #
+def _words(t: str) -> set:
+    stop = {"and", "the", "of", "for", "with", "theorem", "rule", "distribution", "test", "testing"}
+    return {w for w in re.findall(r"[a-z]{3,}", str(t).lower()) if w not in stop} or set(re.findall(r"[a-z]{3,}", str(t).lower()))
+
+
+def topic_score(topic: str):
+    """(correct, total) from every quiz answered on this topic (matched by name or key words)."""
+    target = _words(topic)
+    c = n = 0
+    for name, rec in st.session_state.get("topic_stats", {}).items():
+        w = _words(name)
+        if str(name).strip().lower() == str(topic).strip().lower() or (target and w and len(target & w) / len(target) >= 0.5):
+            c += rec["correct"]
+            n += rec["total"]
+    return c, n
+
+
+def level_from_score(c: int, n: int) -> str:
+    pct = 100 * c / n
+    return "Strong" if pct >= 80 else "Okay" if pct >= 50 else "Weak"
+
+
+def search_word(topic: str) -> str:
+    ws = [w for w in re.findall(r"[A-Za-z]{4,}", topic) if w.lower() not in {"theorem", "rule", "testing", "techniques"}]
+    return (ws[0] if ws else topic).lower()
+
+
+def go_page(page_name: str, **state) -> None:
+    """Button callback: open another page with some boxes already filled in."""
+    for k, v in state.items():
+        st.session_state[k] = v
+    st.session_state.nav = page_name
+
+
+DIAG_SYSTEM_EXTRA = ("\nThis is a DIAGNOSTIC test. Use EXACTLY these topic names in the topic field, and write exactly "
+                     "{k} question(s) for EACH topic, mixing easy and medium difficulty: {topics}")
 
 
 # --------------------------------------------------------------------------- #
@@ -991,6 +1185,203 @@ FORMULAS = {
 }
 
 
+EXTRA_FORMULAS = {
+    "Calculus": [
+        F("Common limits", r"\lim_{x\to 0}\frac{\sin x}{x} = 1,\qquad \lim_{x\to\infty}\left(1+\frac{1}{x}\right)^{x} = e,\qquad \lim_{x\to 0}\frac{e^{x}-1}{x} = 1", "Standard limits used everywhere."),
+        F("Limit definition of derivative", r"f'(x) = \lim_{h\to 0}\frac{f(x+h)-f(x)}{h}", "Derivative from first principles."),
+        F("Inverse trig derivatives", r"(\sin^{-1}x)' = \frac{1}{\sqrt{1-x^{2}}},\qquad (\tan^{-1}x)' = \frac{1}{1+x^{2}}", "Memorise these two."),
+        F("Exponential & log (any base)", r"(a^{x})' = a^{x}\ln a,\qquad (\log_a x)' = \frac{1}{x\ln a}", "Base other than e."),
+        F("Implicit differentiation", r"\frac{dy}{dx} = -\frac{F_x}{F_y}\quad\text{for } F(x,y)=0", "Differentiate both sides, then solve for dy/dx."),
+        F("Mean value theorem", r"f'(c) = \frac{f(b)-f(a)}{b-a}\quad\text{for some } c\in(a,b)", "f continuous on [a,b], differentiable on (a,b)."),
+        F("Critical points & second derivative test", r"f'(c)=0:\quad f''(c)>0 \Rightarrow \text{min},\quad f''(c)<0 \Rightarrow \text{max}", "Finding maxima and minima."),
+        F("Substitution rule", r"\int f(g(x))\,g'(x)\,dx = \int f(u)\,du,\quad u = g(x)", "Reverse chain rule.", r"$\int 2x\cos(x^2)dx = \sin(x^2)+C$"),
+        F("Trig integrals", r"\int \sin x\,dx = -\cos x + C,\quad \int \cos x\,dx = \sin x + C,\quad \int \sec^{2}x\,dx = \tan x + C", "Basic trig antiderivatives."),
+        F("Exponential integral", r"\int e^{ax}\,dx = \frac{1}{a}e^{ax} + C", "a ≠ 0."),
+        F("Partial fractions (linear factors)", r"\frac{px+q}{(x-a)(x-b)} = \frac{A}{x-a} + \frac{B}{x-b}", "Split before integrating rational functions."),
+        F("Area between curves", r"A = \int_{a}^{b}\big(f(x) - g(x)\big)\,dx,\quad f \ge g", "Top curve minus bottom curve."),
+        F("Volume of revolution (disk)", r"V = \pi\int_{a}^{b} \big(f(x)\big)^{2}\,dx", "Rotate y = f(x) about the x-axis."),
+        F("Arc length", r"L = \int_{a}^{b}\sqrt{1 + \big(f'(x)\big)^{2}}\,dx", "Length of a curve."),
+        F("Improper integral", r"\int_{a}^{\infty} f(x)\,dx = \lim_{t\to\infty}\int_{a}^{t} f(x)\,dx", "Converges if the limit is finite."),
+        F("Maclaurin series", r"e^{x} = \sum_{n=0}^{\infty}\frac{x^{n}}{n!},\quad \sin x = \sum_{n=0}^{\infty}\frac{(-1)^{n}x^{2n+1}}{(2n+1)!},\quad \cos x = \sum_{n=0}^{\infty}\frac{(-1)^{n}x^{2n}}{(2n)!}", "Taylor series at a = 0."),
+        F("Geometric series (infinite)", r"\sum_{n=0}^{\infty} r^{n} = \frac{1}{1-r},\quad |r|<1", "Converges only when |r| < 1."),
+        F("Ratio test", r"L = \lim_{n\to\infty}\left|\frac{a_{n+1}}{a_n}\right|:\quad L<1 \text{ converges},\ L>1 \text{ diverges}", "L = 1: test fails."),
+        F("Partial derivatives & chain rule (2 variables)", r"\frac{dz}{dt} = \frac{\partial z}{\partial x}\frac{dx}{dt} + \frac{\partial z}{\partial y}\frac{dy}{dt}", "z = f(x, y) with x, y depending on t."),
+        F("Directional derivative", r"D_{\mathbf{u}}f = \nabla f\cdot\mathbf{u},\quad \|\mathbf{u}\| = 1", "Rate of change in direction u."),
+        F("Hessian / second derivative test (2D)", r"D = f_{xx}f_{yy} - f_{xy}^{2}:\ D>0,\ f_{xx}>0 \Rightarrow \min;\ D>0,\ f_{xx}<0 \Rightarrow \max;\ D<0 \Rightarrow \text{saddle}", "Classify critical points of f(x, y)."),
+        F("Lagrange multipliers", r"\nabla f = \lambda\,\nabla g,\qquad g(x,y) = c", "Optimise f subject to a constraint g = c."),
+        F("Jacobian", r"J = \begin{pmatrix}\frac{\partial f_1}{\partial x} & \frac{\partial f_1}{\partial y}\\ \frac{\partial f_2}{\partial x} & \frac{\partial f_2}{\partial y}\end{pmatrix}", "Matrix of first partial derivatives."),
+        F("Double integral in polar coordinates", r"\iint_{R} f(x,y)\,dA = \int_{\alpha}^{\beta}\int_{r_1}^{r_2} f(r\cos\theta, r\sin\theta)\,r\,dr\,d\theta", "Don't forget the extra r."),
+    ],
+    "Linear Algebra": [
+        F("Inner product (dot product)", r"\langle \mathbf{u},\mathbf{v}\rangle = \mathbf{u}^{T}\mathbf{v} = \sum_{i} u_i v_i", "Symmetric, linear, and ⟨v,v⟩ > 0 for v ≠ 0."),
+        F("Norm from inner product", r"\|\mathbf{v}\| = \sqrt{\langle \mathbf{v},\mathbf{v}\rangle}", "Length of a vector."),
+        F("Cauchy–Schwarz inequality", r"|\langle \mathbf{u},\mathbf{v}\rangle| \le \|\mathbf{u}\|\,\|\mathbf{v}\|", "Equality when u and v are parallel."),
+        F("Triangle inequality", r"\|\mathbf{u}+\mathbf{v}\| \le \|\mathbf{u}\| + \|\mathbf{v}\|", "True for any norm."),
+        F("Angle between vectors", r"\cos\theta = \frac{\langle \mathbf{u},\mathbf{v}\rangle}{\|\mathbf{u}\|\,\|\mathbf{v}\|}", "Orthogonal when ⟨u,v⟩ = 0."),
+        F("Projection onto a vector", r"\operatorname{proj}_{\mathbf{v}}\mathbf{u} = \frac{\langle \mathbf{u},\mathbf{v}\rangle}{\langle \mathbf{v},\mathbf{v}\rangle}\,\mathbf{v}", "The 'shadow' of u on v."),
+        F("Gram–Schmidt process", r"\mathbf{v}_1 = \mathbf{u}_1,\quad \mathbf{v}_k = \mathbf{u}_k - \sum_{j=1}^{k-1}\frac{\langle \mathbf{u}_k,\mathbf{v}_j\rangle}{\langle \mathbf{v}_j,\mathbf{v}_j\rangle}\mathbf{v}_j,\quad \mathbf{e}_k = \frac{\mathbf{v}_k}{\|\mathbf{v}_k\|}", "Turns any basis into an orthonormal basis."),
+        F("Orthogonal matrix", r"Q^{T}Q = I \quad\Longleftrightarrow\quad Q^{-1} = Q^{T}", "Columns are orthonormal; preserves lengths."),
+        F("QR decomposition", r"A = QR,\quad Q^{T}Q = I,\ R \text{ upper triangular},\ r_{ij} = \langle \mathbf{q}_i, \mathbf{a}_j\rangle", "Gram–Schmidt on the columns of A gives Q; R = QᵀA."),
+        F("Least squares (normal equations)", r"A^{T}A\,\hat{\mathbf{x}} = A^{T}\mathbf{b}\qquad\text{or}\qquad R\,\hat{\mathbf{x}} = Q^{T}\mathbf{b}", "Best-fit solution of an overdetermined system Ax ≈ b."),
+        F("Projection matrix", r"P = A\,(A^{T}A)^{-1}A^{T},\qquad P^{2} = P,\ P^{T} = P", "Projects onto the column space of A."),
+        F("LU decomposition", r"A = LU:\quad L\mathbf{y} = \mathbf{b}\ \text{(forward)},\quad U\mathbf{x} = \mathbf{y}\ \text{(backward)}", "L lower, U upper triangular (Gaussian elimination)."),
+        F("Determinant properties", r"\det(AB) = \det A\,\det B,\quad \det(A^{T}) = \det A,\quad \det(A^{-1}) = \frac{1}{\det A},\quad \det(kA) = k^{n}\det A", "A is n × n."),
+        F("3×3 determinant (cofactor expansion)", r"\det A = a_{11}C_{11} + a_{12}C_{12} + a_{13}C_{13},\quad C_{ij} = (-1)^{i+j}M_{ij}", "Expand along any row or column."),
+        F("Inverse via adjugate", r"A^{-1} = \frac{1}{\det A}\operatorname{adj}(A),\quad \operatorname{adj}(A) = C^{T}", "C = matrix of cofactors."),
+        F("Characteristic polynomial (2×2)", r"\lambda^{2} - \operatorname{tr}(A)\,\lambda + \det A = 0", "Quick eigenvalues of a 2 × 2 matrix."),
+        F("Diagonalization", r"A = PDP^{-1}\ \Rightarrow\ A^{k} = PD^{k}P^{-1}", "P = eigenvectors, D = eigenvalues (needs n independent eigenvectors)."),
+        F("Spectral theorem (symmetric A)", r"A = A^{T}\ \Rightarrow\ A = Q\Lambda Q^{T}", "Real eigenvalues, orthogonal eigenvectors."),
+        F("Positive definite", r"\mathbf{x}^{T}A\mathbf{x} > 0\ \ \forall\,\mathbf{x}\ne\mathbf{0}\ \Longleftrightarrow\ \text{all } \lambda_i > 0", "Symmetric A; used in optimisation."),
+        F("Singular value decomposition (SVD)", r"A = U\Sigma V^{T},\quad U^{T}U = I,\ V^{T}V = I,\ \Sigma = \operatorname{diag}(\sigma_1 \ge \sigma_2 \ge \dots \ge 0)", "Works for ANY m × n matrix."),
+        F("Singular values", r"\sigma_i = \sqrt{\lambda_i(A^{T}A)},\qquad A\mathbf{v}_i = \sigma_i\mathbf{u}_i", "V = eigenvectors of AᵀA, U = eigenvectors of AAᵀ."),
+        F("Low-rank approximation (Eckart–Young)", r"A_k = \sum_{i=1}^{k}\sigma_i\,\mathbf{u}_i\mathbf{v}_i^{T}", "Best rank-k approximation (image compression, PCA)."),
+        F("Rank, 2-norm & condition number", r"\operatorname{rank}(A) = \#\{\sigma_i > 0\},\quad \|A\|_2 = \sigma_1,\quad \kappa(A) = \frac{\sigma_{\max}}{\sigma_{\min}}", "Large κ means an ill-conditioned system."),
+        F("Frobenius norm", r"\|A\|_F = \sqrt{\sum_{i,j} a_{ij}^{2}} = \sqrt{\sum_i \sigma_i^{2}}", "Matrix 'length'."),
+        F("Power method", r"\mathbf{x}_{k+1} = \frac{A\mathbf{x}_k}{\|A\mathbf{x}_k\|},\qquad \lambda_1 \approx \frac{\mathbf{x}_k^{T}A\mathbf{x}_k}{\mathbf{x}_k^{T}\mathbf{x}_k}", "Finds the dominant eigenvalue (largest |λ|) and its eigenvector."),
+        F("Rayleigh quotient", r"R(\mathbf{x}) = \frac{\mathbf{x}^{T}A\mathbf{x}}{\mathbf{x}^{T}\mathbf{x}}", "Eigenvalue estimate from an approximate eigenvector."),
+        F("Inverse power method", r"(A - \mu I)\,\mathbf{y}_{k+1} = \mathbf{x}_k,\qquad \mathbf{x}_{k+1} = \frac{\mathbf{y}_{k+1}}{\|\mathbf{y}_{k+1}\|}", "Finds the eigenvalue closest to the shift μ."),
+        F("Cayley–Hamilton theorem", r"p(\lambda) = \det(A - \lambda I)\ \Rightarrow\ p(A) = 0", "Every matrix satisfies its own characteristic equation."),
+        F("Change of basis", r"[\mathbf{x}]_{B} = P_{B}^{-1}\,\mathbf{x},\qquad [T]_{B} = P_{B}^{-1}\,A\,P_{B}", "P_B has the basis vectors as columns."),
+        F("Cross product (ℝ³)", r"\mathbf{u}\times\mathbf{v} = (u_2v_3 - u_3v_2,\ u_3v_1 - u_1v_3,\ u_1v_2 - u_2v_1),\quad \|\mathbf{u}\times\mathbf{v}\| = \|\mathbf{u}\|\|\mathbf{v}\|\sin\theta", "Perpendicular to both u and v."),
+    ],
+    "Discrete Math": [
+        F("Permutations with repetition", r"\frac{n!}{n_1!\,n_2!\cdots n_k!}", "Arrangements of letters with repeats.", r"MISSISSIPPI: $\frac{11!}{1!\,4!\,4!\,2!}$"),
+        F("Combinations with repetition", r"\binom{n+r-1}{r}", "Choose r items from n types, repeats allowed (stars and bars)."),
+        F("Inclusion–exclusion (3 sets)", r"|A\cup B\cup C| = |A|+|B|+|C| - |A\cap B| - |A\cap C| - |B\cap C| + |A\cap B\cap C|", "Add singles, subtract pairs, add the triple."),
+        F("Derangements", r"D_n = n!\sum_{k=0}^{n}\frac{(-1)^{k}}{k!} \approx \frac{n!}{e}", "Nobody gets their own item."),
+        F("Pascal's identity", r"\binom{n}{k} = \binom{n-1}{k-1} + \binom{n-1}{k}", "Builds Pascal's triangle."),
+        F("Linear recurrence (characteristic equation)", r"a_n = c_1a_{n-1} + c_2a_{n-2}\ \Rightarrow\ r^{2} - c_1r - c_2 = 0,\quad a_n = \alpha r_1^{n} + \beta r_2^{n}", "Repeated root r: a_n = (α + βn) rⁿ."),
+        F("Master theorem", r"T(n) = aT(n/b) + \Theta(n^{d}):\ d>\log_b a \Rightarrow \Theta(n^{d});\ d=\log_b a \Rightarrow \Theta(n^{d}\log n);\ d<\log_b a \Rightarrow \Theta(n^{\log_b a})", "Divide-and-conquer running times."),
+        F("Sums of powers", r"\sum_{i=1}^{n} i^{2} = \frac{n(n+1)(2n+1)}{6},\qquad \sum_{i=1}^{n} i^{3} = \left(\frac{n(n+1)}{2}\right)^{2}", "Proved by induction."),
+        F("Division algorithm", r"a = bq + r,\quad 0 \le r < b", "Basis of mod and gcd."),
+        F("Euclidean algorithm", r"\gcd(a,b) = \gcd(b,\ a \bmod b),\qquad \gcd(a,0) = a", "Fast gcd."),
+        F("Bézout's identity", r"\gcd(a,b) = sa + tb \quad\text{for some integers } s,t", "Found with the extended Euclidean algorithm."),
+        F("gcd and lcm", r"\gcd(a,b)\cdot\operatorname{lcm}(a,b) = ab", "For positive integers."),
+        F("Modular arithmetic", r"a \equiv b \pmod m \iff m \mid (a-b);\quad (a+b)\bmod m,\ (ab)\bmod m \text{ can be reduced first}", "Clock arithmetic."),
+        F("Fermat's little theorem", r"a^{p-1} \equiv 1 \pmod p\quad (p \text{ prime},\ p\nmid a)", "Used in RSA and fast powers."),
+        F("Euler's totient", r"\varphi(n) = n\prod_{p\mid n}\left(1 - \frac{1}{p}\right),\qquad a^{\varphi(n)} \equiv 1 \pmod n", "gcd(a, n) = 1."),
+        F("Quantifier negation", r"\neg\forall x\,P(x) \equiv \exists x\,\neg P(x),\qquad \neg\exists x\,P(x) \equiv \forall x\,\neg P(x)", "Swap the quantifier, negate inside."),
+        F("Biconditional", r"p \leftrightarrow q \equiv (p\to q)\land(q\to p)", "If and only if."),
+        F("Boolean algebra laws", r"x + x' = 1,\quad x\cdot x' = 0,\quad x + xy = x,\quad (x+y)' = x'y'", "Complement, absorption, De Morgan."),
+        F("Number of functions & relations", r"|B|^{|A|} \text{ functions } A\to B,\qquad 2^{n^{2}} \text{ relations on an } n\text{-set}", "Counting functions and relations."),
+        F("Complete graph edges", r"|E(K_n)| = \binom{n}{2} = \frac{n(n-1)}{2}", "Every pair joined."),
+        F("Euler's formula (planar graphs)", r"V - E + F = 2,\qquad E \le 3V - 6\ (V\ge 3)", "Connected planar graph."),
+        F("Euler paths and circuits", r"\text{circuit} \iff \text{all degrees even};\quad \text{path} \iff \text{exactly 2 odd degrees}", "Connected graph."),
+        F("Big-O definition", r"f(n) = O(g(n)) \iff \exists\,c,n_0:\ |f(n)| \le c\,|g(n)|\ \ \forall n \ge n_0", "Upper bound on growth."),
+        F("Catalan numbers", r"C_n = \frac{1}{n+1}\binom{2n}{n}", "Binary trees, balanced brackets."),
+    ],
+    "Probability": [
+        F("Probability with counting", r"P(A) = \frac{\binom{K}{k}\binom{N-K}{n-k}}{\binom{N}{n}}", "Choosing without replacement (hypergeometric)."),
+        F("Hypergeometric mean", r"E[X] = n\frac{K}{N}", "n draws, K successes in N items."),
+        F("Negative binomial", r"P(X = k) = \binom{k-1}{r-1}p^{r}(1-p)^{k-r}", "k trials to get the r-th success."),
+        F("Discrete uniform", r"P(X = x) = \frac{1}{n},\quad \mu = \frac{n+1}{2},\ \sigma^{2} = \frac{n^{2}-1}{12}", "Fair die: n = 6."),
+        F("Variance of a sum", r"\operatorname{Var}(X+Y) = \operatorname{Var}(X) + \operatorname{Var}(Y) + 2\operatorname{Cov}(X,Y)", "Cov = 0 if X, Y independent."),
+        F("Covariance & correlation (random variables)", r"\operatorname{Cov}(X,Y) = E[XY] - E[X]E[Y],\qquad \rho = \frac{\operatorname{Cov}(X,Y)}{\sigma_X\sigma_Y}", "ρ between −1 and 1."),
+        F("Marginal & conditional (joint distributions)", r"p_X(x) = \sum_{y} p(x,y),\qquad p(y\mid x) = \frac{p(x,y)}{p_X(x)}", "From a joint probability table."),
+        F("Continuous probability", r"P(a \le X \le b) = \int_{a}^{b} f(x)\,dx,\qquad \int_{-\infty}^{\infty} f(x)\,dx = 1", "Area under the density."),
+        F("CDF", r"F(x) = P(X \le x),\qquad f(x) = F'(x)", "Cumulative distribution function."),
+        F("Law of total expectation", r"E[X] = \sum_{i} E[X\mid A_i]\,P(A_i)", "Average over cases."),
+        F("Markov & Chebyshev inequalities", r"P(X \ge a) \le \frac{E[X]}{a},\qquad P(|X-\mu| \ge k\sigma) \le \frac{1}{k^{2}}", "Bounds without knowing the distribution."),
+        F("Poisson approximation to binomial", r"\text{Bin}(n,p) \approx \text{Poisson}(\lambda = np)", "n large, p small (np < 10)."),
+        F("Normal approximation (continuity correction)", r"P(X \le k) \approx P\!\left(Z \le \frac{k + 0.5 - np}{\sqrt{np(1-p)}}\right)", "np ≥ 5 and n(1−p) ≥ 5."),
+        F("Central limit theorem", r"\bar{X} \approx N\!\left(\mu, \frac{\sigma^{2}}{n}\right),\qquad Z = \frac{\bar{X}-\mu}{\sigma/\sqrt{n}}", "n ≥ 30 (any population shape)."),
+        F("Sampling distribution of a proportion", r"\hat{p} \approx N\!\left(p, \frac{p(1-p)}{n}\right)", "np ≥ 10 and n(1−p) ≥ 10."),
+        F("Moment generating function", r"M_X(t) = E[e^{tX}],\qquad E[X^{n}] = M_X^{(n)}(0)", "Moments from derivatives at 0."),
+    ],
+    "Statistics": [
+        F("Mean of grouped data", r"\bar{x} = \frac{\sum f_i x_i}{\sum f_i}", "x_i = class midpoint."),
+        F("Median of grouped data", r"\text{Median} = L + \frac{\frac{n}{2} - F}{f}\times h", "L = lower boundary of median class, F = cumulative f before it, f = its frequency, h = width."),
+        F("Mode of grouped data", r"\text{Mode} = L + \frac{f_1 - f_0}{2f_1 - f_0 - f_2}\times h", "f₁ = modal class, f₀ before, f₂ after."),
+        F("Quartiles of grouped data", r"Q_k = L + \frac{\frac{kn}{4} - F}{f}\times h", "k = 1 or 3."),
+        F("Variance of grouped data", r"s^{2} = \frac{\sum f_i x_i^{2} - n\bar{x}^{2}}{n-1}", "Shortcut formula with midpoints."),
+        F("Shortcut variance (raw data)", r"s^{2} = \frac{\sum x_i^{2} - \frac{(\sum x_i)^{2}}{n}}{n-1}", "Faster by calculator."),
+        F("Percentile position", r"\text{position of } P_k = \frac{k}{100}(n+1)", "In sorted data."),
+        F("Weighted, geometric & harmonic mean", r"\bar{x}_w = \frac{\sum w_i x_i}{\sum w_i},\quad G = \sqrt[n]{x_1x_2\cdots x_n},\quad H = \frac{n}{\sum 1/x_i}", "GPA uses a weighted mean."),
+        F("Pearson's skewness", r"Sk = \frac{3(\bar{x} - \text{median})}{s}", ">0 right-skewed, <0 left-skewed."),
+        F("Mean absolute deviation", r"MAD = \frac{1}{n}\sum |x_i - \bar{x}|", "Average distance from the mean."),
+        F("Standard error of a proportion", r"SE(\hat{p}) = \sqrt{\frac{\hat{p}(1-\hat{p})}{n}}", "Spread of the sample proportion."),
+        F("One-proportion z test", r"z = \frac{\hat{p} - p_0}{\sqrt{p_0(1-p_0)/n}}", "Test a claimed proportion."),
+        F("Two-proportion z test", r"z = \frac{\hat{p}_1 - \hat{p}_2}{\sqrt{\hat{p}(1-\hat{p})\left(\frac{1}{n_1}+\frac{1}{n_2}\right)}},\quad \hat{p} = \frac{x_1+x_2}{n_1+n_2}", "Compare two proportions."),
+        F("Paired t test", r"t = \frac{\bar{d}}{s_d/\sqrt{n}},\quad df = n-1", "d = before − after for each pair."),
+        F("Pooled two-sample t test", r"t = \frac{\bar{x}_1-\bar{x}_2}{s_p\sqrt{\frac{1}{n_1}+\frac{1}{n_2}}},\quad s_p^{2} = \frac{(n_1-1)s_1^{2}+(n_2-1)s_2^{2}}{n_1+n_2-2}", "Equal variances assumed."),
+        F("CI for a difference of means", r"(\bar{x}_1-\bar{x}_2) \pm t_{\alpha/2}\sqrt{\frac{s_1^{2}}{n_1}+\frac{s_2^{2}}{n_2}}", "Does the interval contain 0?"),
+        F("F test for two variances", r"F = \frac{s_1^{2}}{s_2^{2}},\quad df = (n_1-1,\ n_2-1)", "Put the larger variance on top."),
+        F("One-way ANOVA", r"F = \frac{MSB}{MSW} = \frac{SSB/(k-1)}{SSW/(N-k)}", "k groups, N observations."),
+        F("Chi-square degrees of freedom", r"df = (r-1)(c-1)\ \text{(independence)},\qquad df = k-1\ \text{(goodness of fit)}", "Expected count E = (row total × column total) / n."),
+        F("Spearman rank correlation", r"r_s = 1 - \frac{6\sum d_i^{2}}{n(n^{2}-1)}", "d = difference in ranks."),
+        F("Regression standard error", r"s_e = \sqrt{\frac{\sum (y_i - \hat{y}_i)^{2}}{n-2}},\qquad SE(b_1) = \frac{s_e}{\sqrt{\sum (x_i-\bar{x})^{2}}}", "Test the slope with t = b₁ / SE(b₁)."),
+        F("Adjusted R²", r"\bar{R}^{2} = 1 - (1-R^{2})\frac{n-1}{n-k-1}", "k = number of predictors."),
+        F("Sample size for a proportion", r"n = \frac{z_{\alpha/2}^{2}\,p(1-p)}{E^{2}}\quad (p = 0.5 \text{ if unknown})", "E = margin of error."),
+        F("Errors and power", r"\alpha = P(\text{reject } H_0 \mid H_0 \text{ true}),\quad \beta = P(\text{keep } H_0 \mid H_0 \text{ false}),\quad \text{power} = 1-\beta", "Type I and Type II errors."),
+    ],
+    "Numerical Methods": [
+        F("Bisection method", r"c = \frac{a+b}{2};\ \ f(a)f(c) < 0 \Rightarrow b = c,\ \text{else } a = c", "Root in [a, b] when f(a)f(b) < 0. Halves the error each step."),
+        F("Bisection error bound", r"|c_n - r| \le \frac{b-a}{2^{n}}", "Number of steps for tolerance ε: n ≥ log₂((b−a)/ε)."),
+        F("Newton–Raphson method", r"x_{n+1} = x_n - \frac{f(x_n)}{f'(x_n)}", "Fast (quadratic) convergence near the root."),
+        F("Secant method", r"x_{n+1} = x_n - f(x_n)\frac{x_n - x_{n-1}}{f(x_n) - f(x_{n-1})}", "Newton without the derivative."),
+        F("Regula falsi (false position)", r"c = \frac{a\,f(b) - b\,f(a)}{f(b) - f(a)}", "Like bisection but uses the secant line."),
+        F("Fixed-point iteration", r"x_{n+1} = g(x_n),\quad \text{converges if } |g'(x)| < 1 \text{ near the root}", "Rewrite f(x) = 0 as x = g(x)."),
+        F("Absolute & relative error", r"E_a = |x - \tilde{x}|,\qquad E_r = \frac{|x - \tilde{x}|}{|x|}", "x true value, x̃ approximation."),
+        F("Lagrange interpolation", r"P(x) = \sum_{i=0}^{n} y_i\,L_i(x),\qquad L_i(x) = \prod_{j\ne i}\frac{x - x_j}{x_i - x_j}", "Polynomial through n + 1 points."),
+        F("Newton divided differences", r"P(x) = f[x_0] + f[x_0,x_1](x-x_0) + f[x_0,x_1,x_2](x-x_0)(x-x_1) + \cdots", r"$f[x_0,x_1] = \frac{f(x_1)-f(x_0)}{x_1-x_0}$"),
+        F("Forward difference derivative", r"f'(x) \approx \frac{f(x+h) - f(x)}{h},\qquad f'(x) \approx \frac{f(x+h) - f(x-h)}{2h}\ \text{(central)}", "Central difference is more accurate."),
+        F("Trapezoidal rule", r"\int_{a}^{b} f(x)\,dx \approx \frac{h}{2}\left[f_0 + 2(f_1 + \dots + f_{n-1}) + f_n\right],\quad h = \frac{b-a}{n}", "Joins points with straight lines."),
+        F("Simpson's 1/3 rule", r"\int_{a}^{b} f(x)\,dx \approx \frac{h}{3}\left[f_0 + 4(f_1 + f_3 + \dots) + 2(f_2 + f_4 + \dots) + f_n\right]", "n must be EVEN."),
+        F("Simpson's 3/8 rule", r"\int_{a}^{b} f(x)\,dx \approx \frac{3h}{8}\left[f_0 + 3f_1 + 3f_2 + 2f_3 + 3f_4 + 3f_5 + 2f_6 + \dots + f_n\right]", "n a multiple of 3."),
+        F("Euler's method (ODE)", r"y_{n+1} = y_n + h\,f(x_n, y_n)", "Solves y' = f(x, y) step by step."),
+        F("Modified Euler / Heun", r"y_{n+1} = y_n + \frac{h}{2}\left[f(x_n,y_n) + f\big(x_{n+1},\ y_n + hf(x_n,y_n)\big)\right]", "Predictor–corrector, more accurate."),
+        F("Runge–Kutta 4 (RK4)", r"y_{n+1} = y_n + \frac{h}{6}(k_1 + 2k_2 + 2k_3 + k_4)", r"$k_1=f(x_n,y_n),\ k_2=f(x_n+\frac h2,y_n+\frac h2k_1),\ k_3=f(x_n+\frac h2,y_n+\frac h2k_2),\ k_4=f(x_n+h,y_n+hk_3)$"),
+        F("Jacobi iteration", r"x_i^{(k+1)} = \frac{1}{a_{ii}}\left(b_i - \sum_{j\ne i} a_{ij}x_j^{(k)}\right)", "Converges if A is diagonally dominant."),
+        F("Gauss–Seidel iteration", r"x_i^{(k+1)} = \frac{1}{a_{ii}}\left(b_i - \sum_{j<i} a_{ij}x_j^{(k+1)} - \sum_{j>i} a_{ij}x_j^{(k)}\right)", "Uses new values immediately, usually faster than Jacobi."),
+        F("Power method (dominant eigenvalue)", r"\mathbf{x}_{k+1} = \frac{A\mathbf{x}_k}{\|A\mathbf{x}_k\|_\infty},\qquad \lambda_1 \approx \|A\mathbf{x}_k\|_\infty", "Scale by the largest entry each step."),
+    ],
+}
+for _subj, _items in EXTRA_FORMULAS.items():
+    FORMULAS.setdefault(_subj, [])
+    FORMULAS[_subj].extend(_items)
+
+def match_subject(name: str) -> str:
+    """Map an AI-given subject name onto one of the app's subjects (else 'Other')."""
+    n = str(name or "").strip().lower()
+    for s_ in SUBJECTS:
+        if n == s_.lower() or (n and (n in s_.lower() or s_.lower() in n)):
+            return s_
+    keys = {"Linear Algebra": ("matrix", "vector", "eigen", "linear", "svd", "qr", "gram"),
+            "Calculus": ("deriv", "integr", "limit", "calculus", "series"),
+            "Discrete Math": ("discrete", "graph", "logic", "combinator", "set", "recurrence", "number theory"),
+            "Probability": ("probab", "random variable", "distribution"),
+            "Statistics": ("statist", "regression", "test", "sampling", "mean", "variance"),
+            "Numerical Methods": ("numerical", "newton", "bisection", "simpson", "trapez", "iteration", "interpolation")}
+    for s_, ks in keys.items():
+        if any(k in n for k in ks):
+            return s_
+    return "Other"
+
+
+def add_my_formulas(items: list, source: str) -> int:
+    """Add formulas to 'my formulas' (skipping duplicates of built-in and existing ones). Returns how many were added."""
+    norm = lambda l: re.sub(r"\s+|\\[,;:! ]|\\q?quad", "", clean_latex(l))
+    have = {norm(f["latex"]) for fs in FORMULAS.values() for f in fs} | {norm(f["latex"]) for f in st.session_state.my_formulas}
+    added = 0
+    for f in items:
+        if not f.get("latex") or norm(f["latex"]) in have:
+            continue
+        have.add(norm(f["latex"]))
+        st.session_state.my_formulas.append({"name": str(f.get("name", "Formula")), "latex": clean_latex(f["latex"]),
+                                             "meaning": str(f.get("meaning", "")),
+                                             "subject": match_subject(f.get("subject", "")), "source": source})
+        added += 1
+    return added
+
+
+FORMULA_SYSTEM = """[task:formulas] You are a university mathematics and statistics teacher for BS Computing students.
+List the key exam formulas for the topic the student gives (definitions, main results, algorithm steps written
+as formulas, and common special cases). Return JSON:
+{"formulas": [{"name": "short name", "latex": "correct LaTeX WITHOUT $ signs", "meaning": "one line: what it is / when to use it",
+  "subject": "one of: Calculus, Linear Algebra, Discrete Math, Probability, Statistics, Numerical Methods, Other"}]}
+Give 5-12 formulas. Use standard textbook notation. Double-check every formula is mathematically correct."""
+
+
 def cheat_sheet_html(groups: dict) -> str:
     parts = []
     for subject, items in groups.items():
@@ -1020,79 +1411,259 @@ def cheat_sheet_html(groups: dict) -> str:
 # --------------------------------------------------------------------------- #
 # Planner
 # --------------------------------------------------------------------------- #
-WEIGHT = {"Weak": 3, "Okay": 2, "Strong": 1}
+CONF_W = {"Weak": 3, "Okay": 2, "Strong": 1}
+IMP_W = {"High": 3, "Medium": 2, "Low": 1}
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+# (learn sessions by confidence, practice sessions by confidence, revision gaps in days)
+PLAN_LEVELS = [
+    ({"Weak": 3, "Okay": 2, "Strong": 1}, {"Weak": 2, "Okay": 1, "Strong": 1}, (1, 3, 7)),
+    ({"Weak": 3, "Okay": 2, "Strong": 1}, {"Weak": 2, "Okay": 1, "Strong": 0}, (1, 3)),
+    ({"Weak": 2, "Okay": 1, "Strong": 1}, {"Weak": 1, "Okay": 1, "Strong": 0}, (1, 3)),
+    ({"Weak": 2, "Okay": 1, "Strong": 1}, {"Weak": 1, "Okay": 0, "Strong": 0}, (2,)),
+    ({"Weak": 1, "Okay": 1, "Strong": 0}, {"Weak": 1, "Okay": 0, "Strong": 0}, (1,)),
+]
+PLAN_LEVEL_NAMES = ["Full plan: deep learning, practice and 3 spaced revisions per topic",
+                    "Balanced plan: learning, practice and 2 revisions per topic",
+                    "Compact plan: fewer sessions per topic",
+                    "Tight plan: focus on learning weak topics",
+                    "Crash plan: the essentials only"]
 
 
-def build_plan(topics: pd.DataFrame, start: dt.date, exam: dt.date, hours: float) -> pd.DataFrame:
-    days = (exam - start).days
-    if days < 1:
-        raise ValueError("The exam date must be after the start date.")
-    rows_t = []
+def to_date(v):
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):  # also catches NaT (which is a datetime subclass)
+            return None
+    except Exception:
+        pass
+    if isinstance(v, dt.datetime):
+        return v.date()
+    if isinstance(v, dt.date):
+        return v
+    try:
+        return dt.date.fromisoformat(str(v)[:10])
+    except Exception:
+        return None
+
+
+def clean_topics(topics: pd.DataFrame, default_exam: dt.date) -> list:
+    rows = []
     for r in topics.to_dict("records"):
         topic = str(r.get("Topic") or "").strip()
-        if topic and topic.lower() != "nan":
-            conf = r.get("Confidence") if r.get("Confidence") in WEIGHT else "Okay"
-            rows_t.append({"Subject": str(r.get("Subject") or "General"), "Topic": topic, "Confidence": conf})
-    if not rows_t:
+        if not topic or topic.lower() in ("nan", "none"):
+            continue
+        rows.append({
+            "Subject": str(r.get("Subject") or "General"),
+            "Topic": topic,
+            "Confidence": r.get("Confidence") if r.get("Confidence") in CONF_W else "Okay",
+            "Importance": r.get("Importance") if r.get("Importance") in IMP_W else "Medium",
+            "Exam": to_date(r.get("Exam date")) or default_exam,
+        })
+    return rows
+
+
+def _learn_count(base: int, importance: str) -> int:
+    if base == 0:
+        return 0
+    return max(1, base + (1 if importance == "High" else -1 if importance == "Low" else 0))
+
+
+def build_plan(topics: pd.DataFrame, start: dt.date, default_exam: dt.date, hours: float,
+               session_len: int = 50, days_off=(), start_time: dt.time = dt.time(16, 0),
+               done_counts: dict | None = None):
+    """Smart study plan.
+
+    * Focused sessions with breaks (Pomodoro 25+5 or deep focus 50+10) at real clock times.
+    * Each subject can have its own exam date; the day before each exam is for formulas + a mock test.
+    * Priority = how weak you are x how important the topic is; urgent deadlines come first.
+    * Topics are interleaved (no topic twice in a row, at most 2 sessions of a topic per day).
+    * Learn -> Practice -> spaced Revision (1, 3, 7 days later: active recall).
+    * If time is short, the plan automatically switches to a lighter level and says so.
+    Returns (DataFrame, info dict).
+    """
+    rows = clean_topics(topics, default_exam)
+    if not rows:
         raise ValueError("Add at least one topic.")
-    rows_t.sort(key=lambda r: -WEIGHT[r["Confidence"]])
-    day_min = max(30, int(hours * 60))
-    date_of = lambda d: (start + dt.timedelta(days=d)).isoformat()
-    plan = []
+    for r in rows:
+        if r["Exam"] <= start:
+            raise ValueError(f"The exam date for {r['Subject']} ({r['Exam']}) must be after the start date.")
+    done_counts = done_counts or {}
+    brk = 5 if session_len <= 30 else 10
+    per_day = max(1, int(round(hours * 60)) // (session_len + brk))
+    last_exam = max(r["Exam"] for r in rows)
+    days = [start + dt.timedelta(days=d) for d in range((last_exam - start).days)]
+    off = set(days_off or [])
 
-    def add(d, subj, task, typ, mins):
-        plan.append({"Day": d + 1, "Date": date_of(d), "Subject": subj, "Task": task, "Type": typ,
-                     "Minutes": int(mins), "Done": False})
+    def slots_on(day):
+        return 0 if WEEKDAYS[day.weekday()] in off else per_day
 
-    if days == 1:  # exam tomorrow: crash plan for today
-        per = max(15, int(day_min * 0.75 / len(rows_t)) // 5 * 5)
-        for r in rows_t:
-            add(0, r["Subject"], f"Quick revision: {r['Topic']} (key formulas + 2 solved examples)", "Crash revision", per)
-        add(0, "All", "Read the Cheat Sheet + short mock test in Exam Mode", "Final prep", max(20, day_min - per * len(rows_t)))
-        return pd.DataFrame(plan)
+    exams = sorted({r["Exam"] for r in rows})
+    final_day = {}
+    for ex in exams:
+        cands = [d for d in days if d < ex and slots_on(d) > 0]
+        final_day[ex] = cands[-1] if cands else None
+    if not any(slots_on(d) for d in days):
+        raise ValueError("There are no study days before the exam. Remove some days off or change the dates.")
+    total_slots = sum(slots_on(d) for d in days)
+    reserved = sum(min(2, slots_on(fd)) for fd in {v for v in final_day.values() if v})
+    supply = max(0, total_slots - reserved)
 
-    study_days = days - 1  # the last day before the exam is reserved
-    learn_cap = int(day_min * 0.7)
-    wsum = sum(WEIGHT[r["Confidence"]] for r in rows_t)
-    total = learn_cap * study_days
-    alloc = [max(20, int(total * WEIGHT[r["Confidence"]] / wsum) // 5 * 5) for r in rows_t]
-    used = [0] * study_days
-    first_day = {}
-    d = 0
-    for r, mins in zip(rows_t, alloc):
-        rem = mins
-        part = 1
-        while rem > 0:
-            if d >= study_days:
-                d = study_days - 1
-                take = rem
-            else:
-                free = learn_cap - used[d]
-                if free < 15:
-                    d += 1
-                    continue
-                take = min(rem, free)
-            label = f"Learn: {r['Topic']}" + (f" (part {part})" if take < mins else "")
-            add(d, r["Subject"], label + " — notes, solved examples, 5 practice questions", "Learn", take)
-            first_day[r["Topic"]] = (d, r["Subject"])  # last learning day
-            used[d] += take
-            rem -= take
-            part += 1
-    rev_min = max(15, min(30, (day_min - learn_cap) // 2))
-    for topic, (d0, subj) in first_day.items():
-        for gap in (1, 3, 7):
-            if d0 + gap < study_days:
-                add(d0 + gap, subj, f"Revise: {topic} — formulas + 3 quick questions", "Revise", rev_min)
-    last = days - 1
-    add(last, "All", "Formula revision with the Cheat Sheet", "Final prep", int(day_min * 0.35))
-    add(last, "All", "Full mock test in Exam Mode (timed)", "Final prep", int(day_min * 0.4))
-    weak = [r["Topic"] for r in rows_t if r["Confidence"] == "Weak"][:3]
-    add(last, "All", "Light review of weak topics: " + (", ".join(weak) if weak else "mistakes from mock tests"),
-        "Final prep", int(day_min * 0.25))
-    order = {"Learn": 0, "Revise": 1, "Crash revision": 0, "Final prep": 2}
-    df = pd.DataFrame(plan)
-    df["_o"] = df["Type"].map(order)
-    return df.sort_values(["Day", "_o"]).drop(columns="_o").reset_index(drop=True)
+    def counts(level, r):
+        L, P, G = PLAN_LEVELS[level]
+        n_l = max(0, _learn_count(L[r["Confidence"]], r["Importance"]) - done_counts.get((r["Topic"], "Learn"), 0))
+        n_p = max(0, P[r["Confidence"]] - done_counts.get((r["Topic"], "Practice"), 0))
+        return n_l, n_p, G
+
+    # Per-topic plan level: start everyone on the full plan, then lighten the LEAST important /
+    # strongest topics first until the plan fits the time available.
+    prio_of = {r["Topic"]: CONF_W[r["Confidence"]] * IMP_W[r["Importance"]] for r in rows}
+    lv = {r["Topic"]: 0 for r in rows}
+
+    def need_of():
+        return sum(a + b + len(g) for a, b, g in (counts(lv[r["Topic"]], r) for r in rows))
+
+    while need_of() > supply:
+        movable = [r for r in rows if lv[r["Topic"]] < len(PLAN_LEVELS) - 1]
+        if not movable:
+            break
+        r = min(movable, key=lambda x: (prio_of[x["Topic"]] + 2 * lv[x["Topic"]], -lv[x["Topic"]]))
+        lv[r["Topic"]] += 1
+    # If time is left over, give the most important topics a richer plan again.
+    for r in sorted(rows, key=lambda x: -prio_of[x["Topic"]]):
+        while lv[r["Topic"]] > 0:
+            lv[r["Topic"]] -= 1
+            if need_of() > supply:
+                lv[r["Topic"]] += 1
+                break
+    demand = need_of()
+    level = max(lv.values())
+
+    pending, seq, state = [], 0, {}
+    for r in rows:
+        n_l, n_p, gaps = counts(lv[r["Topic"]], r)
+        prio = CONF_W[r["Confidence"]] * IMP_W[r["Importance"]]
+        fd = final_day[r["Exam"]]
+        deadline = (fd - dt.timedelta(days=1)) if fd and fd > start else (fd or r["Exam"] - dt.timedelta(days=1))
+        state[r["Topic"]] = {"left": n_l + n_p, "gaps": gaps, "row": r, "rev_deadline": fd or deadline}
+        for k in range(1, n_l + 1):
+            pending.append({"r": r, "type": "Learn", "k": k, "n": n_l, "prio": prio, "release": start,
+                            "deadline": deadline, "seq": (seq := seq + 1)})
+        for k in range(1, n_p + 1):
+            pending.append({"r": r, "type": "Practice", "k": k, "n": n_p, "prio": prio, "release": start,
+                            "deadline": deadline, "seq": (seq := seq + 1)})
+
+    def add_revisions(topic, day):
+        st_ = state[topic]
+        for gap in st_["gaps"]:
+            rel = day + dt.timedelta(days=gap)
+            pending.append({"r": st_["row"], "type": "Revise", "k": gap, "n": 0, "prio": CONF_W[st_["row"]["Confidence"]] + 1,
+                            "release": rel, "deadline": st_["rev_deadline"], "seq": (seq_box.__setitem__(0, seq_box[0] + 1) or seq_box[0])})
+
+    seq_box = [seq]
+    for topic, st_ in state.items():
+        if st_["left"] == 0:  # already learned & practised (replan): only revisions remain
+            add_revisions(topic, start - dt.timedelta(days=1))
+
+    def text(t):
+        r, tp = t["r"], t["type"]
+        if tp == "Learn":
+            part = f" (part {t['k']} of {t['n']})" if t["n"] > 1 else ""
+            return f"Learn: {r['Topic']}{part}: notes + voice-teacher explanation + 2 worked examples"
+        if tp == "Practice":
+            return f"Practice: {r['Topic']}: solve 5 problems on your own (Study Pack › More practice), then check"
+        return f"Revise: {r['Topic']}: write the formulas from memory, then 3 quick questions (active recall)"
+
+    order = {"Learn": 0, "Practice": 1, "Revise": 2}
+    out = []
+
+    def slot_time(day, i):
+        t0 = dt.datetime.combine(day, start_time) + dt.timedelta(minutes=i * (session_len + brk))
+        t1 = t0 + dt.timedelta(minutes=session_len)
+        return f"{t0:%H:%M}–{t1:%H:%M}"
+
+    for day in days:
+        n = slots_on(day)
+        if n == 0:
+            continue
+        i = 0
+        for ex, fd in final_day.items():
+            if fd == day:
+                subs = ", ".join(sorted({r["Subject"] for r in rows if r["Exam"] == ex}))
+                for task in (f"Final prep: formula revision with the Cheat Sheet ({subs})",
+                             f"Final prep: timed mock test in Exam Mode ({subs}), then review mistakes"):
+                    if i < n:
+                        out.append({"Date": day.isoformat(), "Day": WEEKDAYS[day.weekday()], "Time": slot_time(day, i),
+                                    "Subject": subs, "Topic": "", "Task": task, "Type": "Final prep",
+                                    "Minutes": session_len, "Done": False})
+                        i += 1
+        today_count, last_topic, buffer_added = {}, None, False
+        while i < n:
+            cands = [t for t in pending if t["release"] <= day <= t["deadline"]
+                     and (t["type"] != "Practice" or not any(p["type"] == "Learn" and p["r"]["Topic"] == t["r"]["Topic"]
+                                                             for p in pending))]
+            nice = [t for t in cands if t["r"]["Topic"] != last_topic and today_count.get(t["r"]["Topic"], 0) < 2]
+            pool = nice or cands
+            if not pool:
+                if not buffer_added and day < max(exams) - dt.timedelta(days=1):
+                    out.append({"Date": day.isoformat(), "Day": WEEKDAYS[day.weekday()], "Time": slot_time(day, i),
+                                "Subject": "All", "Topic": "", "Task": "Buffer: catch up on anything unfinished, or rest",
+                                "Type": "Buffer", "Minutes": session_len, "Done": False})
+                    buffer_added = True
+                break
+            t = min(pool, key=lambda x: (min((x["deadline"] - day).days, 3), -x["prio"], order[x["type"]], x["seq"]))
+            pending.remove(t)
+            tp = t["r"]["Topic"]
+            out.append({"Date": day.isoformat(), "Day": WEEKDAYS[day.weekday()], "Time": slot_time(day, i),
+                        "Subject": t["r"]["Subject"], "Topic": tp, "Task": text(t), "Type": t["type"],
+                        "Minutes": session_len, "Done": False})
+            i += 1
+            today_count[tp] = today_count.get(tp, 0) + 1
+            last_topic = tp
+            if t["type"] in ("Learn", "Practice"):
+                state[tp]["left"] -= 1
+                if state[tp]["left"] == 0:
+                    add_revisions(tp, day)
+
+    missed = sorted({t["r"]["Topic"] for t in pending if t["type"] in ("Learn", "Practice")})
+    if level == 0:
+        summary = PLAN_LEVEL_NAMES[0]
+    elif len(set(lv.values())) > 1:
+        summary = ("Smart mix: your weak and important topics get the most sessions; "
+                   "easier topics get lighter plans so everything fits your time")
+    else:
+        summary = PLAN_LEVEL_NAMES[level]
+    info = {
+        "level": summary, "level_index": level, "topic_levels": {t: PLAN_LEVEL_NAMES[v].split(":")[0] for t, v in lv.items()},
+        "per_day": per_day, "session_len": session_len, "break": brk,
+        "available_h": round(supply * session_len / 60, 1), "needed_h": round(demand * session_len / 60, 1),
+        "unscheduled": missed, "skipped_revisions": sum(1 for t in pending if t["type"] == "Revise"),
+        "exams": {str(ex): (final_day[ex].isoformat() if final_day[ex] else None) for ex in exams},
+    }
+    df = pd.DataFrame(out, columns=["Date", "Day", "Time", "Subject", "Topic", "Task", "Type", "Minutes", "Done"])
+    return df, info
+
+
+def plan_ics(df: pd.DataFrame) -> str:
+    """Calendar file (.ics) for Google Calendar / phone calendars."""
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MathMate AI//Study plan//EN", "CALSCALE:GREGORIAN"]
+    stamp = dt.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    for i, r in enumerate(df.to_dict("records")):
+        try:
+            d = dt.date.fromisoformat(str(r["Date"]))
+            a, b = str(r["Time"]).split("–")
+            t0 = dt.datetime.combine(d, dt.time.fromisoformat(a))
+            t1 = dt.datetime.combine(d, dt.time.fromisoformat(b))
+        except Exception:
+            continue
+        summary = str(r["Task"]).replace(",", "\\,").replace(";", "\\;")[:150]
+        lines += ["BEGIN:VEVENT", f"UID:mathmate-{i}-{t0:%Y%m%d%H%M}@mathmate", f"DTSTAMP:{stamp}",
+                  f"DTSTART:{t0:%Y%m%dT%H%M%S}", f"DTEND:{t1:%Y%m%dT%H%M%S}",
+                  f"SUMMARY:{('✅ ' if r.get('Done') else '')}{summary}", f"DESCRIPTION:{r['Subject']} · {r['Type']}",
+                  "BEGIN:VALARM", "TRIGGER:-PT10M", "ACTION:DISPLAY", "DESCRIPTION:Study session", "END:VALARM",
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
 
 
 # --------------------------------------------------------------------------- #
@@ -1160,7 +1731,8 @@ and return JSON:
 {"title": "short lecture title",
  "summary": ["5-8 short bullet points"],
  "concepts": [{"term": "...", "explanation": "1-3 simple sentences"}],
- "formulas": [{"name": "...", "latex": "LaTeX without $ signs", "meaning": "when/how to use it"}],
+ "formulas": [{"name": "...", "latex": "LaTeX without $ signs", "meaning": "when/how to use it",
+               "subject": "one of: Calculus, Linear Algebra, Discrete Math, Probability, Statistics, Numerical Methods, Other"}],
  "examples": [{"problem": "...", "steps": ["step 1", "step 2"], "answer": "..."}],
  "exam_questions": ["likely exam question", "..."]}
 Rules: base everything on the material; include every formula that appears, written in
@@ -1186,7 +1758,8 @@ def merge_pack(parts: list) -> dict:
                 if k not in seen_f:
                     seen_f.add(k)
                     pack["formulas"].append({"name": str(f.get("name", "Formula")), "latex": clean_latex(f["latex"]),
-                                             "meaning": str(f.get("meaning", ""))})
+                                             "meaning": str(f.get("meaning", "")),
+                                             "subject": match_subject(str(f.get("subject", "")))})
         for e in p.get("examples", []):
             if isinstance(e, dict) and e.get("problem"):
                 steps = e.get("steps", [])
@@ -1223,16 +1796,18 @@ def best_chunks(question: str, chunks: list, k: int = 3) -> list:
 # --------------------------------------------------------------------------- #
 # Sidebar
 # --------------------------------------------------------------------------- #
-PAGES = ["🏠 Home", "📅 Exam Planner", "📂 Study Pack", "🧮 Solver", "📐 Cheat Sheet",
-         "🎲 Probability Lab", "📋 Stat Tables", "📊 Stats Lab", "📝 Exam Mode"]
+PAGES = ["🏠 Home", "📂 Study Pack", "🧮 Solver", "📐 Cheat Sheet", "🎲 Probability Lab",
+         "📋 Stat Tables", "📊 Stats Lab", "📝 Exam Mode", "📅 Exam Planner"]
 
 with st.sidebar:
     st.title("🧮 MathMate AI")
     st.caption("Math + Stats exam prep for BS Computing")
     page = st.radio("Go to", PAGES, label_visibility="collapsed", key="nav")
     days_left = (st.session_state.exam_date - dt.date.today()).days
-    if days_left >= 0:
+    if st.session_state.get("exam_date_set") and days_left >= 0:
         st.metric("Days to exam", days_left)
+    else:
+        st.caption("📅 Set your exam date in **Exam Planner** to start the countdown.")
     st.divider()
     with st.expander("⚙️ Settings", expanded=not cfg("GROQ_API_KEY")):
         key = cfg("GROQ_API_KEY")
@@ -1246,18 +1821,27 @@ with st.sidebar:
     with st.expander("💾 Save / load progress"):
         st.caption("Free hosting forgets data on refresh. Download your progress and load it next time.")
         plan_now = st.session_state.plan_current if st.session_state.plan_current is not None else st.session_state.plan
+        tdf = st.session_state.topics_df.copy()
+        tdf["Exam date"] = tdf["Exam date"].map(lambda v: to_date(v).isoformat() if to_date(v) else None)
         progress = {
-            "version": 1,
+            "version": 2,
             "exam_date": st.session_state.exam_date.isoformat(),
+            "exam_date_set": bool(st.session_state.get("exam_date_set")),
             "start_date": st.session_state.start_date.isoformat(),
             "hours": st.session_state.hours,
-            "topics": st.session_state.topics_df.to_dict("records"),
+            "session_len": st.session_state.get("session_len", 50),
+            "days_off": st.session_state.get("days_off", []),
+            "start_time": st.session_state.get("start_time", dt.time(16, 0)).strftime("%H:%M"),
+            "plan_info": st.session_state.get("plan_info"),
+            "topics": tdf.to_dict("records"),
             "plan": plan_now.to_dict("records") if isinstance(plan_now, pd.DataFrame) else None,
             "quiz_history": st.session_state.quiz_history,
             "weak_topics": st.session_state.weak_topics,
             "my_formulas": st.session_state.my_formulas,
+            "topic_stats": st.session_state.get("topic_stats", {}),
         }
-        st.download_button("Download progress", json.dumps(progress, indent=1), "mathmate_progress.json", "application/json")
+        st.download_button("Download progress", json.dumps(progress, indent=1, default=str), "mathmate_progress.json",
+                           "application/json")
         up = st.file_uploader("Load progress file", type=["json"], key="progress_up")
         if up is not None and st.button("Load it"):
             try:
@@ -1265,7 +1849,12 @@ with st.sidebar:
                 st.session_state.exam_date = dt.date.fromisoformat(d["exam_date"])
                 st.session_state.start_date = dt.date.fromisoformat(d.get("start_date", dt.date.today().isoformat()))
                 st.session_state.hours = float(d.get("hours", 3))
-                st.session_state.topics_df = pd.DataFrame(d["topics"])[["Subject", "Topic", "Confidence"]]
+                st.session_state.topics_df = normalize_topics(pd.DataFrame(d["topics"]))
+                st.session_state.exam_date_set = bool(d.get("exam_date_set", True))
+                st.session_state.session_len = int(d.get("session_len", 50))
+                st.session_state.days_off = list(d.get("days_off", []))
+                st.session_state.start_time = dt.time.fromisoformat(d.get("start_time", "16:00"))
+                st.session_state.plan_info = d.get("plan_info")
                 st.session_state.topics_ver += 1
                 st.session_state.plan = pd.DataFrame(d["plan"]) if d.get("plan") else None
                 st.session_state.plan_current = None
@@ -1273,6 +1862,7 @@ with st.sidebar:
                 st.session_state.quiz_history = list(d.get("quiz_history", []))
                 st.session_state.weak_topics = list(d.get("weak_topics", []))
                 st.session_state.my_formulas = list(d.get("my_formulas", []))
+                st.session_state.topic_stats = dict(d.get("topic_stats", {}))
                 loaded = True
             except Exception as e:
                 loaded = False
@@ -1297,7 +1887,7 @@ def page_home():
     st.markdown("#### Your exam-prep partner for **Calculus, Linear Algebra, Discrete Math, Probability & Statistics**")
     c1, c2, c3, c4 = st.columns(4)
     dl = (st.session_state.exam_date - dt.date.today()).days
-    c1.metric("Days to exam", dl if dl >= 0 else "—")
+    c1.metric("Days to exam", dl if (dl >= 0 and st.session_state.get("exam_date_set")) else "Set date")
     plan = st.session_state.plan_current if st.session_state.plan_current is not None else st.session_state.plan
     if isinstance(plan, pd.DataFrame) and len(plan):
         done = plan.loc[plan["Done"].astype(bool), "Minutes"].sum()
@@ -1321,82 +1911,228 @@ def page_home():
         if len(today):
             st.subheader("📌 Today's tasks")
             for r in today.to_dict("records"):
-                st.markdown(f"{'✅' if r['Done'] else '⬜'} **{r['Subject']}** — {r['Task']} ({r['Minutes']} min)")
+                st.markdown(f"{'✅' if r['Done'] else '⬜'} **{r.get('Time') or str(r['Minutes']) + ' min'}** · "
+                            f"{r['Subject']} · {r['Task']}")
     st.subheader("How to use MathMate")
     st.markdown(
-        "1. **📅 Exam Planner** — enter your exam date and topics; get a day-by-day plan (weak topics first).\n"
-        "2. **📂 Study Pack** — upload lecture slides or a PDF; get summary, formulas, solved examples, **new practice problems in the same style**, quiz and flashcards.\n"
-        "3. **🧮 Solver** — solve any math or stats problem step by step, or check *your* working; answers are verified by SymPy/SciPy. Press **▶ Play all** and the 🎓 voice teacher explains every step: why it's done and which rule is used.\n"
-        "4. **📐 Cheat Sheet** — every formula in one place; print it before the exam.\n"
-        "5. **🎲 Probability Lab** / **📋 Stat Tables** / **📊 Stats Lab** — exact probabilities, printable Z, t, χ² and F tables, hypothesis tests and graphs.\n"
-        "6. **📝 Exam Mode** — timed mock test; weak topics go back to your plan.\n\n"
+        "1. **📂 Study Pack** — slides, PDFs (even scanned), photos or typed text → summary, formulas, solved examples, **new practice problems in the same style**, quiz and flashcards.\n"
+        "2. **🧮 Solver** — any math or stats problem step by step, or check *your* working; answers verified by SymPy/SciPy. Press **▶ Play all** and the 🎓 voice teacher explains every step.\n"
+        "3. **📐 Cheat Sheet** — every formula in one place; print it before the exam.\n"
+        "4. **🎲 Probability Lab** / **📋 Stat Tables** / **📊 Stats Lab** — exact probabilities, Z/t/χ²/F tables, charts with how-to guides, hypothesis tests.\n"
+        "5. **📝 Exam Mode** — a timed mock test or a 🩺 **diagnostic test** that measures your level on every topic.\n"
+        "6. **📅 Exam Planner** — uses your test scores (or your own rating) to build a smart timetable; topics below medium get study-now buttons.\n\n"
         "💾 Free hosting forgets data on refresh: use **Save / load progress** in the sidebar."
     )
 
 
 def page_planner():
     st.title("📅 Exam Crunch Planner")
-    st.caption("Weak topics get more time and come first. Each topic is revised again after 1, 3 and 7 days. "
-               "The day before the exam is kept for formulas and a mock test.")
+    st.caption("A smart, day-by-day plan with real clock times. Weak and important topics come first; every "
+               "session is a focused block with a break; topics are mixed (interleaved); each topic is revised again "
+               "after 1, 3 and 7 days (active recall); the day before each exam is for formulas and a mock test.")
+
     c1, c2, c3 = st.columns(3)
     st.session_state.start_date = c1.date_input("Start studying on", st.session_state.start_date)
-    st.session_state.exam_date = c2.date_input("Exam date", st.session_state.exam_date)
+    new_exam = c2.date_input("Main exam date", st.session_state.exam_date,
+                             help="Subjects with a different exam date can have their own date in the table below.")
+    if new_exam != st.session_state.exam_date:
+        st.session_state.exam_date_set = True
+    st.session_state.exam_date = new_exam
     st.session_state.hours = c3.number_input("Study hours per day", 0.5, 14.0, float(st.session_state.hours), 0.5)
+    c4, c5, c6 = st.columns(3)
+    style = c4.radio("Session style", ["Pomodoro (25 min + 5 break)", "Deep focus (50 min + 10 break)"],
+                     index=1 if st.session_state.get("session_len", 50) == 50 else 0, key="session_style")
+    st.session_state.session_len = 25 if style.startswith("Pomodoro") else 50
+    st.session_state.start_time = c5.time_input("Start time each day", st.session_state.get("start_time", dt.time(16, 0)))
+    st.session_state.days_off = c6.multiselect("Days off (no study)", WEEKDAYS, default=st.session_state.get("days_off", []))
 
-    st.markdown("**Your topics** — add rows with the ➕ at the bottom of the table; mark how confident you feel.")
+    st.markdown("**Your topics**: add rows with ➕ at the bottom. *Confidence*: how well you know it. "
+                "*Importance*: how many marks it carries. *Exam date*: only if that subject's exam is on a different day.")
     topics = st.data_editor(
-        st.session_state.topics_df,
-        num_rows="dynamic",
-        **WIDE,
+        st.session_state.topics_df, num_rows="dynamic", **WIDE,
         key=f"topics_editor_{st.session_state.topics_ver}",
         column_config={
             "Subject": st.column_config.SelectboxColumn("Subject", options=SUBJECTS + ["Other"], required=True),
             "Topic": st.column_config.TextColumn("Topic", required=True),
             "Confidence": st.column_config.SelectboxColumn("Confidence", options=["Weak", "Okay", "Strong"], required=True),
+            "Importance": st.column_config.SelectboxColumn("Importance", options=["High", "Medium", "Low"], required=True),
+            "Exam date": st.column_config.DateColumn("Exam date (optional)", format="YYYY-MM-DD"),
         },
     )
-    if st.session_state.weak_topics:
-        missing = [t for t in st.session_state.weak_topics if t not in set(topics["Topic"].astype(str))]
-        if missing and st.button(f"➕ Add {len(missing)} weak topic(s) from your quizzes"):
-            extra = pd.DataFrame([["Other", t, "Weak"] for t in missing], columns=["Subject", "Topic", "Confidence"])
-            st.session_state.topics_df = pd.concat([topics, extra], ignore_index=True)
-            st.session_state.topics_ver += 1
-            st.rerun()
+    b1, b2 = st.columns(2)
+    known = {str(t).strip().lower() for t in topics["Topic"].astype(str)}
+    weak_new = [t for t in st.session_state.weak_topics if t.strip().lower() not in known]
+    if weak_new and b1.button(f"➕ Add {len(weak_new)} weak topic(s) from your quizzes"):
+        extra = pd.DataFrame([["Other", t, "Weak", "High", None] for t in weak_new], columns=TOPIC_COLS)
+        st.session_state.topics_df = normalize_topics(pd.concat([topics, extra], ignore_index=True))
+        st.session_state.topics_ver += 1
+        st.rerun()
+    pack = st.session_state.get("study_pack")
+    pack_terms = [c["term"] for c in (pack or {}).get("concepts", []) if c["term"].strip().lower() not in known][:10]
+    if pack_terms and b2.button(f"➕ Add {len(pack_terms)} topic(s) from your study pack"):
+        extra = pd.DataFrame([["Other", t, "Okay", "Medium", None] for t in pack_terms], columns=TOPIC_COLS)
+        st.session_state.topics_df = normalize_topics(pd.concat([topics, extra], ignore_index=True))
+        st.session_state.topics_ver += 1
+        st.rerun()
+
+    # ---- How is each topic's level decided? ----
+    st.markdown("#### How should MathMate judge your level on each topic?")
+    src = st.radio("Level source", ["📝 From my test results", "✋ I'll rate myself"], horizontal=True,
+                   key="conf_source", label_visibility="collapsed")
+    if src.startswith("📝"):
+        rows = []
+        for r in topics.to_dict("records"):
+            t = str(r.get("Topic") or "").strip()
+            if not t or t.lower() == "nan":
+                continue
+            c, n = topic_score(t)
+            rows.append({"Topic": t, "Test score": f"{c}/{n} ({round(100 * c / n)}%)" if n else "not tested yet",
+                         "Level from test": level_from_score(c, n) if n else "—", "Your table says": r.get("Confidence")})
+        tested = [x for x in rows if x["Level from test"] != "—"]
+        if not tested:
+            st.info("No test results yet. Take a **🩺 Diagnostic test** first: it checks each of your topics and "
+                    "then sets Weak / Okay / Strong for you.")
+            st.button("🩺 Take the diagnostic test", type="primary", on_click=go_page,
+                      args=("📝 Exam Mode",), kwargs={"exam_kind": "🩺 Diagnostic test on my planner topics"})
+        else:
+            st.dataframe(pd.DataFrame(rows), hide_index=True, **WIDE)
+            st.caption("Rule: 80% or more → Strong · 50–79% → Okay · below 50% → Weak. "
+                       "Topics not tested yet keep the level you chose.")
+            changes = sum(1 for x in tested if x["Level from test"] != x["Your table says"])
+            if changes and st.button(f"✅ Use my test results ({changes} topic level(s) will change)", type="primary"):
+                upd = topics.copy()
+                for i, r in upd.iterrows():
+                    c, n = topic_score(str(r["Topic"]))
+                    if n:
+                        upd.at[i, "Confidence"] = level_from_score(c, n)
+                st.session_state.topics_df = normalize_topics(upd)
+                st.session_state.topics_ver += 1
+                st.rerun()
+            elif not changes:
+                st.success("✅ Your topic levels already match your test results.")
+            st.button("🩺 Test me again", on_click=go_page, args=("📝 Exam Mode",),
+                      kwargs={"exam_kind": "🩺 Diagnostic test on my planner topics"})
+    else:
+        st.caption("Set **Confidence** yourself in the table above: Weak (below medium), Okay (medium) or Strong (good).")
+
+    # ---- Weak topics: jump straight to help ----
+    weak_rows = [r for r in topics.to_dict("records")
+                 if str(r.get("Topic") or "").strip() and r.get("Confidence") == "Weak"]
+    if weak_rows:
+        st.markdown("#### 🆘 Topics below medium: study them now")
+        for k, r in enumerate(weak_rows):
+            t, subj = str(r["Topic"]), str(r.get("Subject") or "")
+            c, n = topic_score(t)
+            cols = st.columns([3, 1.2, 1.2, 1.3, 1.2])
+            cols[0].markdown(f"**{t}** · {subj}" + (f"  \n<small>test: {c}/{n}</small>" if n else ""), unsafe_allow_html=True)
+            cols[1].button("📐 Formulas", key=f"wk_f_{k}", on_click=go_page, args=("📐 Cheat Sheet",),
+                           kwargs={"cheat_q": search_word(t)})
+            cols[2].button("📝 Quiz", key=f"wk_q_{k}", on_click=go_page, args=("📝 Exam Mode",),
+                           kwargs={"exam_kind": "📝 Mock test", "exam_topics": t,
+                                   **({"exam_subject": subj} if subj in SUBJECTS else {})})
+            cols[3].button("✍️ Examples", key=f"wk_e_{k}", on_click=go_page, args=("📂 Study Pack",),
+                           kwargs={"pack_source": "✍️ Type or paste text",
+                                   "pack_text": f"{t} ({subj}): explain the topic with worked examples"})
+            cols[4].button("🧮 Solve", key=f"wk_s_{k}", on_click=go_page, args=("🧮 Solver",),
+                           kwargs={"solver_problem": f"Give me a typical exam question on {t} ({subj}) and solve it step by step"})
+
+    def make(done_counts=None, keep=None, start=None):
+        df, info = build_plan(topics, start or st.session_state.start_date, st.session_state.exam_date,
+                              st.session_state.hours, st.session_state.session_len, st.session_state.days_off,
+                              st.session_state.start_time, done_counts)
+        if keep is not None and len(keep):
+            df = pd.concat([keep, df], ignore_index=True)
+        st.session_state.topics_df = topics.reset_index(drop=True)
+        st.session_state.plan, st.session_state.plan_info = df, info
+        st.session_state.plan_current = None
+        st.session_state.plan_ver += 1
+        st.session_state.topics_ver += 1
+        st.session_state.exam_date_set = True
 
     if st.button("🗓️ Make my study plan", type="primary"):
         try:
-            st.session_state.topics_df = topics.reset_index(drop=True)
-            st.session_state.plan = build_plan(topics, st.session_state.start_date, st.session_state.exam_date,
-                                               st.session_state.hours)
-            st.session_state.plan_current = None
-            st.session_state.plan_ver += 1
-            st.session_state.topics_ver += 1
+            make()
             st.rerun()
         except ValueError as e:
             st.error(str(e))
 
     plan = st.session_state.plan
-    if isinstance(plan, pd.DataFrame) and len(plan):
-        st.subheader("Your plan")
-        st.caption("Tick ✔ Done as you finish each task. Download it to keep your progress.")
-        edited = st.data_editor(
-            plan, **WIDE, hide_index=True, key=f"plan_editor_{st.session_state.plan_ver}",
-            disabled=["Day", "Date", "Subject", "Task", "Type", "Minutes"],
-            column_config={"Done": st.column_config.CheckboxColumn("Done"),
-                           "Minutes": st.column_config.NumberColumn("Minutes", format="%d min")},
-        )
-        st.session_state.plan_current = edited
-        done = edited.loc[edited["Done"].astype(bool), "Minutes"].sum()
-        total = edited["Minutes"].sum()
-        st.progress(min(1.0, done / max(1, total)))
+    if not (isinstance(plan, pd.DataFrame) and len(plan)):
+        return
+    for col, default in (("Time", ""), ("Topic", ""), ("Day", "")):
+        if col not in plan.columns:
+            plan[col] = default
+    info = st.session_state.get("plan_info") or {}
+    if info:
+        st.info(f"**{info.get('level', '')}.** You have about **{info.get('available_h')} h** of study time "
+                f"({info.get('per_day')} × {info.get('session_len')}-min sessions a day, with {info.get('break')}-min breaks); "
+                f"the plan uses **{info.get('needed_h')} h**.")
+        if info.get("unscheduled"):
+            st.warning("⚠️ Not enough time to fully cover: **" + ", ".join(info["unscheduled"]) + "**. Add study hours, "
+                       "remove a day off, start earlier, or mark some topics *Strong* / *Low* importance.")
+
+    today = dt.date.today().isoformat()
+    current = st.session_state.plan_current if st.session_state.plan_current is not None else plan
+    todays = current[current["Date"] == today]
+    st.subheader("📌 Today")
+    if len(todays):
+        for r in todays.to_dict("records"):
+            st.markdown(f"{'✅' if r['Done'] else '⬜'} **{r.get('Time', '')}** · {r['Subject']} · {r['Task']}")
+    else:
+        nxt = current[current["Date"] > today]
+        st.caption("No sessions today." + (f" Next session: {nxt.iloc[0]['Date']} at {nxt.iloc[0]['Time']}." if len(nxt) else ""))
+
+    st.subheader("Your plan")
+    st.caption("Tick ✔ Done as you finish each session. Missed some? Press ♻️ Replan and the rest moves to the coming days.")
+    edited = st.data_editor(
+        plan, hide_index=True, key=f"plan_editor_{st.session_state.plan_ver}", **WIDE,
+        column_order=["Done", "Date", "Day", "Time", "Subject", "Type", "Task"],
+        disabled=["Date", "Day", "Time", "Subject", "Topic", "Task", "Type", "Minutes"],
+        column_config={"Done": st.column_config.CheckboxColumn("Done", width="small"),
+                       "Task": st.column_config.TextColumn("Task", width="large")},
+    )
+    st.session_state.plan_current = edited
+    done = edited.loc[edited["Done"].astype(bool), "Minutes"].sum()
+    total = edited["Minutes"].sum()
+    st.progress(min(1.0, done / max(1, total)))
+    due = edited[edited["Date"] < today]
+    due_done = int(due["Done"].astype(bool).sum())
+    if len(due):
+        behind = len(due) - due_done
+        if behind == 0:
+            st.success(f"🎯 On track! {int(done)} of {int(total)} minutes done ({int(100 * done / max(1, total))}%).")
+        else:
+            st.warning(f"⏳ You are {behind} session(s) behind. Press ♻️ Replan to spread them over the coming days.")
+    else:
         st.caption(f"{int(done)} of {int(total)} minutes done ({int(100 * done / max(1, total))}%).")
-        per_day = edited.groupby("Day")["Minutes"].sum()
-        fig = go.Figure(go.Bar(x=per_day.index, y=per_day.values))
-        fig.update_layout(height=230, margin=dict(l=10, r=10, t=30, b=10), title="Minutes per day",
-                          xaxis_title="Day", yaxis_title="Minutes")
-        st.plotly_chart(fig, **WIDE)
-        st.download_button("⬇️ Download plan (CSV, opens in Excel)", edited.to_csv(index=False).encode("utf-8"),
-                           "study_plan.csv", "text/csv")
+
+    per_day = edited.groupby(["Date", "Type"])["Minutes"].sum().unstack(fill_value=0)
+    fig = go.Figure()
+    colors = {"Learn": "#2b6cb0", "Practice": "#38a169", "Revise": "#d69e2e", "Final prep": "#c53030", "Buffer": "#a0aec0"}
+    for tp in [c for c in colors if c in per_day.columns]:
+        fig.add_bar(x=per_day.index, y=per_day[tp], name=tp, marker_color=colors[tp])
+    fig.update_layout(barmode="stack", height=260, margin=dict(l=10, r=10, t=30, b=10), title="Minutes per day",
+                      legend=dict(orientation="h", y=-0.25))
+    st.plotly_chart(fig, **WIDE)
+
+    c1, c2, c3 = st.columns(3)
+    if c1.button("♻️ Replan from today (keeps what you've done)"):
+        try:
+            past_done = edited[edited["Done"].astype(bool)]
+            counts_done = {}
+            for r in past_done.to_dict("records"):
+                if r.get("Topic") and r["Type"] in ("Learn", "Practice"):
+                    counts_done[(r["Topic"], r["Type"])] = counts_done.get((r["Topic"], r["Type"]), 0) + 1
+            keep = past_done.copy()
+            start = max(dt.date.today(), st.session_state.start_date)
+            st.session_state.start_date = start
+            make(counts_done, keep, start)
+            st.rerun()
+        except ValueError as e:
+            st.error(str(e))
+    c2.download_button("📆 Add to my calendar (.ics)", plan_ics(edited).encode("utf-8"), "study_plan.ics", "text/calendar",
+                       help="Open this file to add every session to Google Calendar or your phone calendar, with reminders.")
+    c3.download_button("⬇️ Download plan (CSV / Excel)", edited.to_csv(index=False).encode("utf-8"), "study_plan.csv", "text/csv")
 
 
 SIMILAR_SYSTEM = """[task:similar] You are an experienced exam paper setter for BS Computing courses in
@@ -1582,9 +2318,7 @@ def build_pack_controls(pages: list, source_name: str) -> None:
             st.session_state.study_pack = pack
             st.session_state.study_chunks = chunks
             st.session_state.pop("pack_quiz_result", None)
-            for f in pack["formulas"]:
-                if f["latex"] not in {m["latex"] for m in st.session_state.my_formulas}:
-                    st.session_state.my_formulas.append({**f, "source": source_name})
+            pack["formulas_added"] = add_my_formulas(pack["formulas"], source_name)
             bar.progress(1.0, text="Done!")
         except Exception as e:
             bar.empty()
@@ -1668,11 +2402,12 @@ def page_study_pack():
 
     else:
         title = st.text_input("Topic / title (optional)", placeholder="e.g. Sampling distributions, Chapter 6")
-        txt = st.text_area("Type or paste your notes, questions or a past paper", height=260,
+        txt = st.text_area("Type or paste your notes, questions or a past paper", height=260, key="pack_text",
                            placeholder="Paste lecture notes or a question set, or just type a topic or one question, "
                                        "e.g. 'find derivative of sin(x)' or 'Bayes theorem'…\n"
                                        "Math can be typed normally, e.g. mean = sum(x)/n, or in LaTeX like $\\bar{x}$.")
         t = txt.strip()
+        math_keyboard("pack_text")
         if len(t) >= 3:
             short = len(t) < 300
             if short:
@@ -1698,7 +2433,8 @@ def page_study_pack():
     if not pack:
         return
     st.header(pack.get("title") or "Your study pack")
-    st.caption(f"From: {pack.get('source', 'your file')} · formulas were added to the Cheat Sheet under “My formulas”.")
+    st.caption(f"From: {pack.get('source', 'your file')} · {pack.get('formulas_added', 0)} new formula(s) were added to the "
+               "📐 Cheat Sheet under their subject (marked 📌).")
     sections = ["📝 Summary", "💡 Concepts", "📐 Formulas", "✍️ Solved examples", "🆕 More practice",
                 "❓ Quiz", "🃏 Flashcards", "🎯 Likely exam questions", "💬 Ask your notes"]
     # A remembered selector (instead of st.tabs) so the page stays on the chosen section after any click.
@@ -1816,7 +2552,7 @@ def page_solver():
     mode = st.radio("Mode", ["Solve a problem", "Check my solution"], horizontal=True)
     subject = st.selectbox("Subject", ["Auto-detect"] + SUBJECTS)
     examples = {
-        "Calculus": "Find the derivative of x^2 * sin(x)",
+        "Calculus": "d/dx (x² sin x)",
         "Linear Algebra": "Find the eigenvalues of [[2, 1], [1, 2]]",
         "Discrete Math": "How many ways can a committee of 3 be chosen from 10 students?",
         "Probability": "A fair coin is tossed 10 times. Find P(exactly 4 heads).",
@@ -1824,10 +2560,12 @@ def page_solver():
     }
     problem = st.text_area("Problem", placeholder=examples.get(subject, "e.g. " + examples["Probability"]),
                            height=100, key="solver_problem")
+    math_keyboard("solver_problem", expanded=True)
     working = ""
     if mode == "Check my solution":
-        working = st.text_area("Your working (one step per line)", height=160,
-                               placeholder="d/dx (x^2 sin x)\n= 2x sin x + x^2 sin x\n...")
+        working = st.text_area("Your working (one step per line)", height=160, key="solver_working",
+                               placeholder="d/dx (x² sin x)\n= 2x sin x + x² sin x\n...")
+        math_keyboard("solver_working")
     if st.button("Solve" if mode == "Solve a problem" else "Check my working", type="primary"):
         if not problem.strip():
             st.warning("Type a problem first.")
@@ -1909,45 +2647,587 @@ def page_solver():
         st.info(f"💡 {d['tip']}")
 
 
+def _split_top(latex: str, pattern: str) -> list:
+    parts, depth, i, cur = [], 0, 0, ""
+    while i < len(latex):
+        ch = latex[i]
+        if ch in "{([":
+            depth += 1
+        elif ch in "})]":
+            depth -= 1
+        if depth == 0 and "\\begin" not in cur.split("\\end")[-1]:
+            m = re.match(pattern, latex[i:])
+            if m:
+                if cur.strip():
+                    parts.append(cur.strip().rstrip(","))
+                cur = ""
+                i += m.end()
+                continue
+        cur += ch
+        i += 1
+    if cur.strip():
+        parts.append(cur.strip())
+    return parts or [latex]
+
+
+def split_formula(latex: str, limit: int = 55) -> list:
+    """Split a long formula at top-level ',\\quad' (then ',\\ ') separators so it fits in a card."""
+    latex = clean_latex(latex)
+    if len(latex) <= limit:
+        return [latex]
+    out = []
+    for part in _split_top(latex, r",?\s*\\q?quad\s*"):
+        out += _split_top(part, r",\\ \s*") if len(part) > limit else [part]
+    return out
+
+
+SUBTOPICS = {
+    "Calculus": {
+        "Limits": ["Common limits", "L'Hôpital's rule", "Limit definition of derivative"],
+        "Derivatives": ["Power rule", "Product rule", "Quotient rule", "Chain rule", "Exp & log derivatives", "Trig derivatives",
+                        "Inverse trig derivatives", "Exponential & log (any base)", "Implicit differentiation"],
+        "Applications of derivatives": ["Mean value theorem", "Critical points & second derivative test"],
+        "Integrals": ["Power rule (integral)", "Integral of 1/x", "Trig integrals", "Exponential integral", "Substitution rule",
+                      "Integration by parts", "Partial fractions (linear factors)", "Fundamental theorem", "Improper integral"],
+        "Applications of integrals": ["Area between curves", "Volume of revolution (disk)", "Arc length"],
+        "Series": ["Taylor series", "Maclaurin series", "Geometric series (infinite)", "Ratio test"],
+        "Multivariable calculus": ["Gradient", "Partial derivatives & chain rule (2 variables)", "Directional derivative",
+                                   "Hessian / second derivative test (2D)", "Lagrange multipliers", "Jacobian",
+                                   "Double integral in polar coordinates"],
+    },
+    "Linear Algebra": {
+        "Matrix basics": ["Matrix product", "Transpose / inverse of product", "2×2 inverse", "Inverse via adjugate", "Cramer's rule",
+                          "Rank–nullity", "Change of basis"],
+        "Determinants": ["2×2 determinant", "3×3 determinant (cofactor expansion)", "Determinant properties"],
+        "Vectors": ["Dot product", "Vector norm", "Cross product (ℝ³)", "Angle between vectors"],
+        "Inner products & orthogonality": ["Inner product (dot product)", "Norm from inner product", "Cauchy–Schwarz inequality",
+                                           "Triangle inequality", "Projection onto a vector", "Gram–Schmidt process",
+                                           "Orthogonal matrix", "Projection matrix", "Least squares (normal equations)"],
+        "Eigenvalues & eigenvectors": ["Eigenvalues", "Characteristic polynomial (2×2)", "Trace & determinant", "Diagonalization",
+                                       "Spectral theorem (symmetric A)", "Positive definite", "Cayley–Hamilton theorem"],
+        "Matrix decompositions (LU, QR, SVD)": ["LU decomposition", "QR decomposition", "Singular value decomposition (SVD)",
+                                               "Singular values", "Low-rank approximation (Eckart–Young)",
+                                               "Rank, 2-norm & condition number", "Frobenius norm"],
+        "Numerical eigenvalue methods": ["Power method", "Rayleigh quotient", "Inverse power method"],
+    },
+    "Discrete Math": {
+        "Counting": ["Permutations", "Combinations", "Permutations with repetition", "Combinations with repetition",
+                     "Binomial theorem", "Pascal's identity", "Pigeonhole principle", "Derangements", "Catalan numbers"],
+        "Sets & inclusion–exclusion": ["Inclusion–exclusion", "Inclusion–exclusion (3 sets)", "Power set",
+                                       "Number of functions & relations"],
+        "Logic": ["De Morgan's laws", "Implication", "Biconditional", "Quantifier negation", "Boolean algebra laws"],
+        "Sequences, sums & recurrences": ["Sum of first n integers", "Sums of powers", "Geometric series",
+                                          "Linear recurrence (characteristic equation)", "Master theorem", "Big-O definition"],
+        "Number theory": ["Division algorithm", "Euclidean algorithm", "Bézout's identity", "gcd and lcm", "Modular arithmetic",
+                          "Fermat's little theorem", "Euler's totient"],
+        "Graphs & trees": ["Handshaking lemma", "Tree edges", "Complete graph edges", "Euler's formula (planar graphs)",
+                           "Euler paths and circuits"],
+    },
+    "Probability": {
+        "Basic probability rules": ["Classical probability", "Complement", "Addition rule", "Conditional probability",
+                                    "Independence", "Total probability", "Bayes' theorem", "Probability with counting"],
+        "Random variables": ["Expected value", "Variance", "Linear transformation", "Variance of a sum",
+                             "Covariance & correlation (random variables)", "Marginal & conditional (joint distributions)",
+                             "Law of total expectation", "Moment generating function", "Markov & Chebyshev inequalities"],
+        "Discrete distributions": ["Binomial", "Poisson", "Geometric", "Negative binomial", "Hypergeometric mean",
+                                   "Discrete uniform", "Poisson approximation to binomial"],
+        "Continuous distributions": ["Continuous probability", "CDF", "Uniform (continuous)", "Exponential", "Normal",
+                                     "Z-score", "Empirical rule", "Normal approximation (continuity correction)"],
+        "Sampling distributions": ["Central limit theorem", "Sampling distribution of a proportion"],
+    },
+    "Statistics": {
+        "Measures of centre": ["Mean", "Weighted, geometric & harmonic mean", "Mean of grouped data", "Median of grouped data",
+                               "Mode of grouped data"],
+        "Measures of spread & position": ["Sample variance", "Population variance", "Standard deviation",
+                                          "Shortcut variance (raw data)", "Variance of grouped data", "Mean absolute deviation",
+                                          "Coefficient of variation", "IQR & outliers", "Quartiles of grouped data",
+                                          "Percentile position", "Pearson's skewness"],
+        "Confidence intervals & sample size": ["Standard error", "Standard error of a proportion", "CI for mean (σ known)",
+                                               "CI for mean (σ unknown)", "CI for proportion", "CI for a difference of means",
+                                               "Sample size (mean)", "Sample size for a proportion"],
+        "Hypothesis tests": ["Decision rule", "Errors and power", "One-sample z test", "One-sample t test", "One-proportion z test",
+                             "Two-proportion z test", "Two-sample t (Welch)", "Pooled two-sample t test", "Paired t test",
+                             "F test for two variances", "One-way ANOVA", "Chi-square", "Chi-square degrees of freedom"],
+        "Correlation & regression": ["Covariance", "Pearson correlation", "Spearman rank correlation",
+                                     "Regression slope & intercept", "Coefficient of determination", "Adjusted R²",
+                                     "Regression standard error"],
+    },
+    "Numerical Methods": {
+        "Errors": ["Absolute & relative error"],
+        "Roots of equations": ["Bisection method", "Bisection error bound", "Newton–Raphson method", "Secant method",
+                               "Regula falsi (false position)", "Fixed-point iteration"],
+        "Interpolation & differentiation": ["Lagrange interpolation", "Newton divided differences", "Forward difference derivative"],
+        "Numerical integration": ["Trapezoidal rule", "Simpson's 1/3 rule", "Simpson's 3/8 rule"],
+        "ODEs (differential equations)": ["Euler's method (ODE)", "Modified Euler / Heun", "Runge–Kutta 4 (RK4)"],
+        "Linear systems & eigenvalues": ["Jacobi iteration", "Gauss–Seidel iteration", "Power method (dominant eigenvalue)"],
+    },
+}
+
+# (kind, pattern, symbol shown, meaning). kind "c" = look in the LaTeX, "v" = single letter/variable in the bare formula.
+_G_COMMON = [
+    ("c", r"\\sum", r"\sum", "sum: add up all the terms"),
+    ("c", r"\\prod", r"\prod", "product: multiply all the terms"),
+    ("c", r"\\int", r"\int", "integral: area under the curve / accumulation"),
+    ("c", r"\\lim", r"\lim", "limit: the value approached"),
+    ("c", r"\\infty", r"\infty", "infinity"),
+    ("c", r"\\binom", r"\binom{n}{k}", "'n choose k': number of ways to choose k items from n (order does not matter)"),
+    ("c", r"\w!|\)!", r"n!", "factorial: n × (n−1) × … × 2 × 1"),
+    ("c", r"\\approx", r"\approx", "approximately equal to"),
+    ("c", r"\\pi", r"\pi", "pi ≈ 3.14159"),
+    ("c", r"(?<![A-Za-z\\])e\^", r"e", "Euler's number ≈ 2.71828"),
+    ("c", r"\\ln", r"\ln", "natural logarithm (log base e)"),
+    ("c", r"\\sin|\\cos|\\tan|\\sec", r"\sin,\ \cos,\ \tan", "trigonometric functions (angles in radians)"),
+    ("c", r"\^\{-1\}x", r"\sin^{-1}x", "inverse function: the angle whose sine (tan) is x"),
+]
+_GLOSSARY = {
+    "Calculus": [
+        ("c", r"f''", r"f''(x)", "second derivative: rate of change of the slope (curvature)"),
+        ("c", r"f'(?!')", r"f'(x)", "derivative of f: slope / instantaneous rate of change"),
+        ("c", r"\\frac\{d\}\{dx\}|\\frac\{dy\}\{dx\}|\\frac\{dz\}\{dt\}", r"\frac{d}{dx}", "derivative with respect to x"),
+        ("c", r"\\partial", r"\partial", "partial derivative: change in one variable, others held fixed"),
+        ("c", r"\\nabla", r"\nabla f", "gradient: vector of all partial derivatives (direction of steepest increase)"),
+        ("v", r"(?<![A-Za-z])dx(?![A-Za-z])", r"dx", "a tiny change in x; shows x is the variable of integration"),
+        ("v", r"(?<![A-Za-z])C(?![A-Za-z])", r"C", "constant of integration"),
+        ("v", r"(?<![A-Za-z])F(?![A-Za-z])", r"F(x)", "an antiderivative of f (F' = f)"),
+        ("v", r"(?<![A-Za-z])u(?![A-Za-z])", r"u, v", "two functions (or the substitution u = g(x))"),
+        ("v", r"(?<![A-Za-z])g(?![A-Za-z])", r"g(x)", "a second / inner function"),
+        ("v", r"(?<![A-Za-z])a(?![A-Za-z])", r"a, b", "lower and upper limits (or the point the series is centred on)"),
+        ("v", r"(?<![A-Za-z])h(?![A-Za-z])", r"h", "a small step / change in x"),
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "power / index of the term"),
+        ("v", r"(?<![A-Za-z])r(?![A-Za-z])", r"r", "common ratio (series) or radius (polar)"),
+        ("v", r"(?<![A-Za-z])c(?![A-Za-z])", r"c", "a special point (critical point, or the point in the theorem)"),
+        ("c", r"\\theta", r"\theta", "angle (polar coordinates)"),
+        ("c", r"\\lambda", r"\lambda", "Lagrange multiplier"),
+        ("v", r"(?<![A-Za-z])D(?![A-Za-z])", r"D", "discriminant of the second-derivative test"),
+        ("v", r"(?<![A-Za-z])L(?![A-Za-z])", r"L", "the limit value (ratio test) or arc length"),
+        ("v", r"(?<![A-Za-z])V(?![A-Za-z])", r"V", "volume"),
+        ("v", r"(?<![A-Za-z])A(?![A-Za-z])", r"A", "area"),
+    ],
+    "Linear Algebra": [
+        ("c", r"\\mathbf\{[uvxyb]\}|\\mathbf\{[uvxyb]\}_", r"\mathbf{u},\mathbf{v},\mathbf{x}", "vectors (lists of numbers); bold = vector"),
+        ("c", r"\\mathbf\{e\}", r"\mathbf{e}_k", "unit (normalised) vector of length 1"),
+        ("c", r"\\mathbf\{q\}", r"\mathbf{q}_i", "the i-th orthonormal column of Q"),
+        ("c", r"\\mathbf\{a\}", r"\mathbf{a}_j", "the j-th column of A"),
+        ("c", r"\\langle", r"\langle\mathbf{u},\mathbf{v}\rangle", "inner (dot) product: multiply matching entries and add"),
+        ("c", r"\\\|", r"\|\mathbf{v}\|", "norm: length (size) of the vector"),
+        ("c", r"\^\{?T\}?", r"A^{T}", "transpose: rows become columns"),
+        ("c", r"\^\{-1\}", r"A^{-1}", "inverse matrix: A A⁻¹ = I"),
+        ("c", r"\\det", r"\det A", "determinant: a number; 0 means A has no inverse"),
+        ("c", r"\\operatorname\{tr\}", r"\operatorname{tr}(A)", "trace: sum of the diagonal entries"),
+        ("c", r"\\lambda", r"\lambda", "eigenvalue: Av = λv"),
+        ("c", r"\\sigma", r"\sigma_i", "singular value: σ₁ ≥ σ₂ ≥ … ≥ 0 (square roots of eigenvalues of AᵀA)"),
+        ("c", r"\\Sigma", r"\Sigma", "diagonal matrix of singular values"),
+        ("c", r"\\Lambda", r"\Lambda", "diagonal matrix of eigenvalues"),
+        ("c", r"\\kappa", r"\kappa(A)", "condition number: how sensitive Ax = b is to errors"),
+        ("c", r"\\theta", r"\theta", "angle between the vectors"),
+        ("c", r"\\mu", r"\mu", "shift: the guess of the eigenvalue you want"),
+        ("c", r"\\operatorname\{proj\}", r"\operatorname{proj}_{\mathbf{v}}\mathbf{u}", "projection of u onto v (its 'shadow')"),
+        ("c", r"\\hat\{\\mathbf\{x\}\}", r"\hat{\mathbf{x}}", "least-squares (best-fit) solution"),
+        ("v", r"(?<![A-Za-z])A(?![A-Za-z])", r"A", "the matrix (m × n)"),
+        ("v", r"(?<![A-Za-z])I(?![A-Za-z])", r"I", "identity matrix (1s on the diagonal)"),
+        ("v", r"(?<![A-Za-z])Q(?![A-Za-z])", r"Q", "orthogonal matrix: orthonormal columns, QᵀQ = I"),
+        ("v", r"(?<![A-Za-z])R(?![A-Za-z])", r"R", "upper triangular matrix (zeros below the diagonal)"),
+        ("v", r"(?<![A-Za-z])L(?![A-Za-z])", r"L", "lower triangular matrix (zeros above the diagonal)"),
+        ("v", r"(?<![A-Za-z])U(?![A-Za-z])", r"U", "left singular vectors (SVD) or upper triangular matrix (LU)"),
+        ("v", r"(?<![A-Za-z])V(?![A-Za-z])", r"V", "right singular vectors (eigenvectors of AᵀA)"),
+        ("v", r"(?<![A-Za-z])P(?![A-Za-z])", r"P", "matrix of eigenvectors / change-of-basis / projection matrix"),
+        ("v", r"(?<![A-Za-z])D(?![A-Za-z])", r"D", "diagonal matrix (eigenvalues on the diagonal)"),
+        ("v", r"(?<![A-Za-z])C(?![A-Za-z])", r"C_{ij}", "cofactor: (−1)^{i+j} × minor"),
+        ("v", r"(?<![A-Za-z])M(?![A-Za-z])", r"M_{ij}", "minor: determinant after deleting row i and column j"),
+        ("v", r"(?<![A-Za-z])k(?![A-Za-z])", r"k", "step / iteration number (or the k-th item)"),
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "size: number of columns / unknowns"),
+    ],
+    "Discrete Math": [
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "total number of items / size"),
+        ("v", r"(?<![A-Za-z])r(?![A-Za-z])", r"r", "number of items chosen (or common ratio / root)"),
+        ("v", r"(?<![A-Za-z])k(?![A-Za-z])", r"k", "a count / index / number of boxes"),
+        ("c", r"\|A", r"|A|", "number of elements in set A"),
+        ("c", r"\\cup", r"\cup", "union: in A or B (or both)"),
+        ("c", r"\\cap", r"\cap", "intersection: in both A and B"),
+        ("c", r"\\neg", r"\neg p", "NOT p"),
+        ("c", r"\\land", r"\land", "AND"),
+        ("c", r"\\lor", r"\lor", "OR"),
+        ("c", r"\\to", r"p \to q", "implication: if p then q"),
+        ("c", r"\\leftrightarrow", r"\leftrightarrow", "if and only if (both directions)"),
+        ("c", r"\\equiv", r"\equiv", "logically equivalent / congruent (same remainder)"),
+        ("c", r"\\forall", r"\forall", "for all"),
+        ("c", r"\\exists", r"\exists", "there exists"),
+        ("c", r"\\pmod|\\bmod", r"\bmod m", "remainder after dividing by m"),
+        ("c", r"\\gcd", r"\gcd(a,b)", "greatest common divisor"),
+        ("c", r"lcm", r"\operatorname{lcm}", "least common multiple"),
+        ("c", r"\\varphi", r"\varphi(n)", "Euler's totient: how many numbers ≤ n are coprime to n"),
+        ("c", r"\\mid", r"a \mid b", "a divides b exactly"),
+        ("c", r"\\deg", r"\deg(v)", "degree: number of edges at vertex v"),
+        ("c", r"\\mathcal\{P\}", r"\mathcal{P}(A)", "power set: set of all subsets of A"),
+        ("c", r"\\lceil", r"\lceil x \rceil", "ceiling: round up to the next whole number"),
+        ("c", r"\\Theta", r"\Theta", "tight growth rate (both upper and lower bound)"),
+        ("v", r"(?<![A-Za-z])V(?![A-Za-z])", r"V", "number of vertices"),
+        ("v", r"(?<![A-Za-z])E(?![A-Za-z])", r"E", "number of edges"),
+        ("v", r"(?<![A-Za-z])F(?![A-Za-z])", r"F", "number of faces (regions) of a planar graph"),
+        ("v", r"(?<![A-Za-z])T(?![A-Za-z])", r"T(n)", "running time for input size n"),
+        ("v", r"(?<![A-Za-z])O(?![A-Za-z])", r"O(g)", "big-O: upper bound on growth"),
+        ("v", r"(?<![A-Za-z])p(?![A-Za-z])", r"p", "a prime number (or a logical statement)"),
+        ("v", r"(?<![A-Za-z])q(?![A-Za-z])", r"q", "quotient (or a second statement)"),
+        ("v", r"(?<![A-Za-z])m(?![A-Za-z])", r"m", "the modulus (number you divide by)"),
+        ("c", r"x'", r"x'", "complement of x (NOT x)"),
+        ("c", r"x \+ ", r"x + y", "OR in Boolean algebra"),
+        ("c", r"x\\cdot", r"x \cdot y", "AND in Boolean algebra"),
+    ],
+    "Probability": [
+        ("c", r"P\(", r"P(A)", "probability of event A (between 0 and 1)"),
+        ("c", r"\\mid", r"P(A\mid B)", "probability of A GIVEN that B happened"),
+        ("c", r"\^\{c\}", r"A^{c}", "complement: A does NOT happen"),
+        ("c", r"\\cap", r"A\cap B", "A AND B both happen"),
+        ("c", r"\\cup", r"A\cup B", "A OR B (or both) happens"),
+        ("c", r"E\[", r"E[X]", "expected value: the long-run average"),
+        ("c", r"Var", r"\operatorname{Var}(X)", "variance: average squared distance from the mean"),
+        ("c", r"Cov", r"\operatorname{Cov}(X,Y)", "covariance: how X and Y move together"),
+        ("c", r"\\mu", r"\mu", "mean of the distribution"),
+        ("c", r"\\sigma", r"\sigma", "standard deviation (σ² = variance)"),
+        ("c", r"\\lambda", r"\lambda", "rate: average number of events per interval"),
+        ("c", r"\\rho", r"\rho", "correlation coefficient (−1 to 1)"),
+        ("c", r"\\bar\{X\}", r"\bar{X}", "sample mean (a random variable)"),
+        ("c", r"\\hat\{p\}", r"\hat{p}", "sample proportion"),
+        ("v", r"(?<![A-Za-z])X(?![A-Za-z])", r"X", "random variable (a number decided by chance)"),
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "number of trials / sample size"),
+        ("v", r"(?<![A-Za-z])p(?![A-Za-z])", r"p", "probability of success in one trial"),
+        ("v", r"(?<![A-Za-z])k(?![A-Za-z])", r"k", "number of successes (the value we ask about)"),
+        ("v", r"(?<![A-Za-z])Z(?![A-Za-z])", r"Z", "standard normal variable (mean 0, SD 1)"),
+        ("v", r"(?<![A-Za-z])z(?![A-Za-z])", r"z", "z-score: how many SDs from the mean"),
+        ("v", r"(?<![A-Za-z])f(?![A-Za-z])", r"f(x)", "probability density function (height of the curve)"),
+        ("v", r"(?<![A-Za-z])F(?![A-Za-z])", r"F(x)", "cumulative distribution function: P(X ≤ x)"),
+        ("v", r"(?<![A-Za-z])N(?![A-Za-z])", r"N", "population size (or normal distribution N(μ, σ²))"),
+        ("v", r"(?<![A-Za-z])K(?![A-Za-z])", r"K", "number of successes in the population"),
+        ("v", r"(?<![A-Za-z])a(?![A-Za-z])", r"a, b", "interval end points (or constants in aX + b)"),
+        ("v", r"(?<![A-Za-z])M(?![A-Za-z])", r"M_X(t)", "moment generating function"),
+    ],
+    "Statistics": [
+        ("c", r"\\bar\{x\}", r"\bar{x}", "sample mean (average of the data)"),
+        ("c", r"\\bar\{d\}", r"\bar{d}", "mean of the paired differences"),
+        ("c", r"\\bar\{y\}", r"\bar{y}", "mean of y"),
+        ("c", r"\\hat\{y\}", r"\hat{y}", "predicted value from the regression line"),
+        ("c", r"\\hat\{p\}", r"\hat{p}", "sample proportion = successes ÷ n"),
+        ("c", r"\\mu_0|\\mu_\{0\}", r"\mu_0", "the mean claimed in H₀"),
+        ("c", r"\\mu(?!_0)", r"\mu", "population mean"),
+        ("c", r"\\sigma", r"\sigma", "population standard deviation (σ² = variance)"),
+        ("c", r"\\alpha", r"\alpha", "significance level (e.g. 0.05): chance of a Type I error"),
+        ("c", r"\\beta", r"\beta", "chance of a Type II error"),
+        ("c", r"z_\{\\alpha/2\}", r"z_{\alpha/2}", "critical z value (1.96 for 95%)"),
+        ("c", r"t_\{\\alpha/2", r"t_{\alpha/2}", "critical t value from the t table (use df)"),
+        ("c", r"\\chi", r"\chi^2", "chi-square statistic"),
+        ("c", r"df", r"df", "degrees of freedom"),
+        ("c", r"H_0", r"H_0", "null hypothesis (no effect / no difference)"),
+        ("c", r"SE", r"SE", "standard error: spread of the estimate"),
+        ("c", r"SS", r"SS", "sum of squares"),
+        ("c", r"MSB|MSW", r"MSB,\ MSW", "mean square between / within groups"),
+        ("c", r"Q_1|Q_3|Q_k", r"Q_1, Q_3", "first and third quartiles (25% and 75% points)"),
+        ("c", r"IQR", r"IQR", "interquartile range = Q₃ − Q₁"),
+        ("c", r"s_p", r"s_p", "pooled standard deviation"),
+        ("c", r"s_d", r"s_d", "standard deviation of the differences"),
+        ("c", r"x_i|x_\{i\}", r"x_i", "the i-th data value (or class midpoint)"),
+        ("c", r"f_i|f_0|f_1|f_2", r"f_i", "frequency of class i"),
+        ("c", r"w_i", r"w_i", "weight of value i"),
+        ("c", r"b_1|b_0", r"b_0,\ b_1", "intercept and slope of the regression line"),
+        ("c", r"R\^", r"R^2", "coefficient of determination: share of variation explained"),
+        ("v", r"(?<![A-Za-z])s(?![A-Za-z])", r"s", "sample standard deviation (s² = sample variance)"),
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "sample size (number of observations)"),
+        ("v", r"(?<![A-Za-z])N(?![A-Za-z])", r"N", "population size / total observations"),
+        ("v", r"(?<![A-Za-z])r(?![A-Za-z])", r"r", "Pearson correlation (−1 to 1), or number of rows"),
+        ("v", r"(?<![A-Za-z])E(?![A-Za-z])", r"E", "expected count (chi-square) or margin of error"),
+        ("v", r"(?<![A-Za-z])O(?![A-Za-z])", r"O", "observed count"),
+        ("v", r"(?<![A-Za-z])L(?![A-Za-z])", r"L", "lower class boundary of the class"),
+        ("v", r"(?<![A-Za-z])h(?![A-Za-z])", r"h", "class width"),
+        ("v", r"(?<![A-Za-z])F(?![A-Za-z])", r"F", "cumulative frequency before the class (or the F statistic)"),
+        ("v", r"(?<![A-Za-z])k(?![A-Za-z])", r"k", "number of groups / predictors"),
+        ("v", r"(?<![A-Za-z])p(?![A-Za-z])", r"p", "proportion (or p-value)"),
+        ("v", r"(?<![A-Za-z])d(?![A-Za-z])", r"d", "difference (pair difference or rank difference)"),
+        ("v", r"(?<![A-Za-z])z(?![A-Za-z_])", r"z", "z test statistic"),
+        ("v", r"(?<![A-Za-z])t(?![A-Za-z_])", r"t", "t test statistic"),
+        ("v", r"(?<![A-Za-z])f(?![A-Za-z_])", r"f", "frequency of that class"),
+    ],
+    "Numerical Methods": [
+        ("c", r"x_n|x_\{n", r"x_n", "the current approximation (step n)"),
+        ("c", r"x_\{n\+1\}", r"x_{n+1}", "the next, better approximation"),
+        ("c", r"y_n|y_\{n", r"y_n", "approximate solution value at step n"),
+        ("c", r"k_1|k_2", r"k_1 \dots k_4", "slopes measured at different points in the step (RK4)"),
+        ("c", r"L_i", r"L_i(x)", "Lagrange basis polynomial (1 at x_i, 0 at the other points)"),
+        ("c", r"a_\{ii\}", r"a_{ii}", "diagonal entry of the matrix"),
+        ("c", r"\^\{\(k", r"x^{(k)}", "value after k iterations"),
+        ("c", r"f\[", r"f[x_0, x_1]", "divided difference (slope between points)"),
+        ("c", r"E_a|E_r", r"E_a,\ E_r", "absolute and relative error"),
+        ("c", r"\\tilde", r"\tilde{x}", "the approximate value"),
+        ("v", r"(?<![A-Za-z])h(?![A-Za-z])", r"h", "step size (width of each strip)"),
+        ("v", r"(?<![A-Za-z])a(?![A-Za-z])", r"a, b", "ends of the interval"),
+        ("v", r"(?<![A-Za-z])c(?![A-Za-z])", r"c", "the new point (midpoint / secant point)"),
+        ("v", r"(?<![A-Za-z])g(?![A-Za-z])", r"g(x)", "iteration function (x = g(x) form)"),
+        ("v", r"(?<![A-Za-z])r(?![A-Za-z])", r"r", "the exact root"),
+        ("v", r"(?<![A-Za-z])n(?![A-Za-z])", r"n", "number of steps / sub-intervals"),
+        ("v", r"(?<![A-Za-z])f(?![A-Za-z])", r"f(x)", "the function whose root / integral we want"),
+        ("c", r"f_0|f_1|f_n", r"f_0, f_1, \dots", "function values at the grid points"),
+        ("c", r"\\lambda", r"\lambda_1", "dominant (largest) eigenvalue"),
+    ],
+}
+
+
+def formula_symbols(latex: str, subject: str, limit: int = 12) -> list:
+    """Find the symbols used in a formula and explain each one (for the details pop-up)."""
+    lat = clean_latex(latex)
+    bare = re.sub(r"\\(text|operatorname|mathrm)\{[^{}]*\}", " ", lat)
+    bare = re.sub(r"\\[A-Za-z]+", " ", bare)
+    out, seen = [], set()
+    for kind, pat, sym, meaning in _GLOSSARY.get(subject, []) + _G_COMMON:
+        try:
+            hit = re.search(pat, lat if kind == "c" else bare)
+        except re.error:
+            hit = None
+        if hit and sym not in seen:
+            seen.add(sym)
+            out.append((sym, meaning))
+        if len(out) >= limit:
+            break
+    return out
+
+
+SUBTOPIC_OF = {(subj, name): topic for subj, topics in SUBTOPICS.items() for topic, names in topics.items() for name in names}
+SUBJECT_ICON = {"Calculus": "∫", "Linear Algebra": "🔢", "Discrete Math": "🔗", "Probability": "🎲",
+                "Statistics": "📊", "Numerical Methods": "🖩", "Other": "📌"}
+
+FORMULA_EXPLAIN_SYSTEM = """[task:explain_formula] You are a patient, expert teacher of university mathematics and
+statistics for BS Computing students. Explain ONE formula so a student fully understands it. Return JSON:
+{"idea": "2-3 sentences: what the formula says, in plain words",
+ "variables": [{"symbol": "LaTeX of ONE symbol, without $", "meaning": "what it stands for (units / allowed values if useful)"}],
+ "when_to_use": "1-2 sentences: the kind of exam question where you use it",
+ "example": {"problem": "a short numerical exam-style problem (math in $...$)", "steps": ["step with working", "..."], "answer": "final answer"},
+ "mistakes": ["a common mistake students make", "another one"],
+ "say": "6-9 spoken sentences explaining the formula like a teacher in class: plain words, no symbols or LaTeX"}
+List EVERY symbol that appears in the formula in "variables". Double-check the worked example."""
+
+
+def filter_formulas(items: list, q: str, universe: list | None = None) -> list:
+    """Search formulas. Rules: whole phrase; else (1-2 words) every word; else match formula NAMES, where a two-word
+    name such as 'power method' stops 'power' being searched alone. 'universe' = all formulas being searched together."""
+    q = (q or "").strip().lower().replace("-", " ")
+    if not q:
+        return items
+    uni = universe if universe is not None else items
+    hay = lambda f: (f["name"] + " " + f.get("meaning", "") + " " + f["latex"]).lower().replace("-", " ").replace("–", " ")
+    name_of = lambda f: f["name"].lower().replace("-", " ").replace("–", " ")
+    words = [w for w in re.findall(r"[a-z0-9]{2,}", q) if w not in {"and", "the", "of", "for"}]
+    if any(q in hay(f) for f in uni):
+        return [f for f in items if q in hay(f)]
+    if 0 < len(words) <= 2 and any(all(w in hay(f) for w in words) for f in uni):
+        return [f for f in items if all(w in hay(f) for w in words)]
+    if words:
+        names = [name_of(f) for f in uni]
+        pairs = [f"{a} {b}" for a, b in zip(words, words[1:]) if any(f"{a} {b}" in n for n in names)]
+        used = {w for pr in pairs for w in pr.split()}
+
+        def score(f):
+            n = name_of(f)
+            return 2 * sum(pr in n for pr in pairs) + sum(1 for w in words if w not in used and re.search(rf"\b{re.escape(w)}", n))
+        if any(score(f) for f in uni):
+            return sorted([f for f in items if score(f)], key=lambda f: -score(f))
+        return [f for f in items if any(w in hay(f) for w in words)]
+    return []
+
+
+def mine_for(subject: str) -> list:
+    return [f for f in st.session_state.my_formulas
+            if (f.get("subject") if f.get("subject") in SUBJECTS else "Other") == subject]
+
+
+def _formula_details_body(f: dict, subject: str) -> None:
+    topic = SUBTOPIC_OF.get((subject, f["name"]), "Your formulas" if f.get("source") else "")
+    st.caption(f"{SUBJECT_ICON.get(subject, '')} {subject}" + (f" › {topic}" if topic else ""))
+    for part in split_formula(f["latex"], 70):
+        show_latex(part)
+    if f.get("meaning"):
+        st.markdown(f"**What it means:** {f['meaning']}")
+    syms = formula_symbols(f["latex"], subject)
+    if syms:
+        st.markdown("**Symbols & variables**")
+        for sym, meaning in syms:
+            st.markdown(f"- ${sym}$ : {meaning}")
+    if f.get("example"):
+        st.markdown(f"**Example:** {f['example']}")
+    if f.get("source"):
+        st.caption(f"From: {f['source']}")
+    ck = f"fx_{zlib.crc32((subject + f['latex']).encode())}"
+    cache = st.session_state.setdefault("formula_explain", {})
+    if ck not in cache:
+        if st.button("🎓 Explain it fully: every variable, a worked example, common mistakes (AI)", key=f"btn_{ck}"):
+            if need_ai():
+                with st.spinner("Your teacher is preparing the explanation…"):
+                    try:
+                        cache[ck] = llm_json(FORMULA_EXPLAIN_SYSTEM, f"Subject: {subject}\nFormula name: {f['name']}\n"
+                                             f"Formula (LaTeX): {f['latex']}\nShort meaning: {f.get('meaning', '')}", 0.2)
+                    except Exception as e:
+                        st.error(ai_error(e))
+    d = cache.get(ck)
+    if d:
+        st.divider()
+        st.markdown("### 🎓 Full explanation")
+        if d.get("idea"):
+            st.markdown(d["idea"])
+        vars_ = [v for v in d.get("variables", []) if isinstance(v, dict) and v.get("symbol")]
+        if vars_:
+            st.markdown("**Every variable explained**")
+            for v in vars_:
+                st.markdown(f"- ${clean_latex(v['symbol'])}$ : {v.get('meaning', '')}")
+        if d.get("when_to_use"):
+            st.markdown(f"**When to use it:** {d['when_to_use']}")
+        ex = d.get("example") or {}
+        if isinstance(ex, dict) and ex.get("problem"):
+            st.markdown(f"**Worked example:** {ex['problem']}")
+            for j, stp in enumerate(ex.get("steps", []) if isinstance(ex.get("steps"), list) else [], 1):
+                st.markdown(f"**Step {j}.** {stp}")
+            if ex.get("answer"):
+                st.success(f"Answer: {ex['answer']}")
+        if d.get("mistakes"):
+            st.markdown("**⚠️ Common mistakes**")
+            for m in d["mistakes"]:
+                st.markdown(f"- {m}")
+        if d.get("say"):
+            voice_player([("Explanation", speakable(d["say"]))], f"fxv_{ck}", "Voice teacher: explains this formula")
+    c1, c2 = st.columns(2)
+    c1.button("🧮 Solve a question with this formula", key=f"slv_{ck}", on_click=go_page, args=("🧮 Solver",),
+              kwargs={"solver_problem": f"Give me a typical exam question that uses the formula '{f['name']}' "
+                                        f"({clean_latex(f['latex'])}) and solve it step by step."})
+    c2.button("📝 Quiz me on this", key=f"qz_{ck}", on_click=go_page, args=("📝 Exam Mode",),
+              kwargs={"exam_kind": "📝 Mock test", "exam_topics": f"{f['name']} ({subject})",
+                      **({"exam_subject": subject} if subject in SUBJECTS else {})})
+
+
+_dialog = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+if _dialog is not None:
+    @_dialog("Formula details", width="large")
+    def formula_dialog(f: dict, subject: str) -> None:
+        _formula_details_body(f, subject)
+else:  # very old Streamlit: show the details inline instead of a pop-up
+    def formula_dialog(f: dict, subject: str) -> None:
+        with st.container(border=True):
+            _formula_details_body(f, subject)
+
+
+def formula_cards(items: list, subject: str, key: str) -> None:
+    """Formula cards in two columns; 'Details' opens the explanation pop-up."""
+    cols = st.columns(2)
+    for i, f in enumerate(items):
+        with cols[i % 2].container(border=True):
+            src = str(f.get("source", ""))
+            badge = ("✨ " if src.startswith("AI") else "📌 ") if src else ""
+            st.markdown(f"**{badge}{f['name']}**")
+            for part in split_formula(f["latex"]):
+                show_latex(part)
+            cap = f.get("meaning", "")
+            if src:
+                cap += f"  ·  from {src}"
+            st.caption(cap)
+            if st.button("🔍 Details: symbols & explanation", key=f"det_{key}_{i}_{zlib.crc32(f['latex'].encode())}"):
+                formula_dialog(f, f.get("subject") if f.get("source") and f.get("subject") in SUBJECTS else subject)
+
 def page_cheatsheet():
     st.title("📐 Formula & Cheat Sheet")
-    q = st.text_input("🔎 Search formulas", placeholder="e.g. variance, Bayes, eigen, integral")
-    chosen = st.multiselect("Subjects", SUBJECTS + ["My formulas"], default=SUBJECTS + ["My formulas"])
-    groups = {s: FORMULAS[s] for s in SUBJECTS if s in chosen}
-    if "My formulas" in chosen:
-        groups["My formulas"] = st.session_state.my_formulas
-    if q.strip():
-        ql = q.lower()
-        groups = {s: [f for f in fs if ql in (f["name"] + " " + f.get("meaning", "") + " " + f["latex"]).lower()]
-                  for s, fs in groups.items()}
-    st.download_button("🖨️ Download printable cheat sheet (open, then Ctrl+P)",
-                       cheat_sheet_html(groups).encode("utf-8"), "cheat_sheet.html", "text/html")
-    for subject, items in groups.items():
-        if not items:
-            continue
-        st.header(subject)
-        cols = st.columns(2)
-        for i, f in enumerate(items):
-            with cols[i % 2].container(border=True):
-                st.markdown(f"**{f['name']}**")
-                show_latex(f["latex"])
-                cap = f.get("meaning", "")
-                if f.get("example"):
-                    cap += "  ·  e.g. " + f["example"]
-                if f.get("source"):
-                    cap += f"  ·  from {f['source']}"
-                st.caption(cap)
-    if not any(groups.values()):
-        st.info("No formulas match your search.")
+    n_built = sum(len(v) for v in FORMULAS.values())
+    st.caption(f"**{n_built} formulas built in** + **{len(st.session_state.my_formulas)} of your own** (📌 from your notes, "
+               "✨ from AI). Pick a subject tab, then a subtopic, or search. Press **🔍 Details** on any formula to see "
+               "what every symbol means.")
+    tab_names = ["🔎 Search all"] + [f"{SUBJECT_ICON[s_]} {s_}" for s_ in SUBJECTS] + ["📌 My formulas"]
+    tabs = st.tabs(tab_names)
+
+    with tabs[0]:
+        q = st.text_input("🔎 Search every subject", placeholder="e.g. Gram-Schmidt, SVD, grouped median, Bayes, Simpson",
+                          key="cheat_q")
+        if q.strip():
+            any_hit = False
+            universe = list(st.session_state.my_formulas) + [f for fs in FORMULAS.values() for f in fs]
+            for s_ in SUBJECTS + ["Other"]:
+                hits = filter_formulas(mine_for(s_) + FORMULAS.get(s_, []), q, universe)
+                if hits:
+                    any_hit = True
+                    st.markdown(f"#### {SUBJECT_ICON.get(s_, '')} {s_}: {len(hits)} formula{'s' if len(hits) != 1 else ''}")
+                    formula_cards(hits, s_, f"all_{s_}")
+            if not any_hit:
+                st.info("No formulas match. Try another word, or use **✨ Get formulas for any topic** below.")
+        else:
+            st.info("Type a topic above, or open a **subject tab** to browse its subtopics.")
+
+    for t_i, s_ in enumerate(SUBJECTS, start=1):
+        with tabs[t_i]:
+            topics = list(SUBTOPICS.get(s_, {}).keys())
+            mine = mine_for(s_)
+            options = (["📌 From my notes / AI"] if mine else []) + topics + ["All subtopics"]
+            c1, c2 = st.columns([3, 2])
+            topic = c1.radio("Subtopic", options, horizontal=True, key=f"sub_{s_}")
+            q_s = c2.text_input(f"Search {s_}", key=f"q_{s_}", placeholder="search this subject…")
+            by_name = {f["name"]: f for f in FORMULAS.get(s_, [])}
+            if q_s.strip():
+                items = filter_formulas(mine + FORMULAS.get(s_, []), q_s)
+                st.caption(f"{len(items)} result(s) for “{q_s}” in {s_}")
+            elif topic == "All subtopics":
+                items = mine + FORMULAS.get(s_, [])
+            elif topic.startswith("📌"):
+                items = mine
+            else:
+                items = [by_name[n] for n in SUBTOPICS[s_][topic] if n in by_name]
+            if items:
+                formula_cards(items, s_, f"{s_}_{topic}")
+            else:
+                st.info("No formulas here yet.")
+
+    with tabs[-1]:
+        mine_all = st.session_state.my_formulas
+        if not mine_all:
+            st.info("No formulas of your own yet. Upload notes in **📂 Study Pack** (their formulas are added here "
+                    "automatically), use **✨ Get formulas for any topic** below, or add one yourself.")
+        for s_ in SUBJECTS + ["Other"]:
+            items = mine_for(s_)
+            if items:
+                st.markdown(f"#### {SUBJECT_ICON.get(s_, '')} {s_}")
+                formula_cards(items, s_, f"mine_{s_}")
+        if mine_all and st.button("🗑️ Remove all my formulas", key="clear_my_formulas"):
+            st.session_state.my_formulas = []
+            st.rerun()
+
+    st.divider()
+    with st.expander("✨ Get formulas for any topic (AI), e.g. *SVD*, *QR decomposition*, *Markov chains*",
+                     expanded=bool(st.session_state.get("ai_formula_msg"))):
+        c3, c4 = st.columns([3, 1])
+        topic_ai = c3.text_input("Topic", key="ai_formula_topic", placeholder="e.g. Singular value decomposition")
+        if c4.button("✨ Get formulas", key="ai_formula_go") and topic_ai.strip() and need_ai():
+            with st.spinner("Collecting the key formulas…"):
+                try:
+                    raw = llm_json(FORMULA_SYSTEM, f"Topic: {topic_ai.strip()}", 0.2)
+                    got = [f for f in raw.get("formulas", []) if isinstance(f, dict)]
+                    n_add = add_my_formulas(got, f"AI: {topic_ai.strip()}")
+                    st.session_state.ai_formula_msg = (f"Added {n_add} new formula(s) for “{topic_ai.strip()}”. Find them in "
+                                                       "the subject tab under **📌 From my notes / AI** and in **📌 My formulas**. "
+                                                       "Check them against your notes.")
+                    added_ok = True
+                except Exception as e:
+                    added_ok = False
+                    st.error(ai_error(e))
+            if added_ok:
+                st.rerun()
+        if st.session_state.get("ai_formula_msg"):
+            st.success(st.session_state.pop("ai_formula_msg"))
     with st.expander("➕ Add my own formula"):
         with st.form("add_formula"):
             n = st.text_input("Name")
             l = st.text_input("Formula in LaTeX", placeholder=r"\bar{x} = \frac{1}{n}\sum x_i")
+            subj = st.selectbox("Subject", SUBJECTS + ["Other"])
             m = st.text_input("When to use it")
             if st.form_submit_button("Add") and n and l:
-                st.session_state.my_formulas.append({"name": n, "latex": l, "meaning": m, "source": "added by me"})
+                add_my_formulas([{"name": n, "latex": l, "meaning": m, "subject": subj}], "added by me")
                 st.rerun()
-
+    with st.expander("🖨️ Print a cheat sheet"):
+        subs = st.multiselect("Subjects to print", SUBJECTS + ["Other"], default=SUBJECTS, key="print_subjects")
+        q_p = st.text_input("Only formulas matching (optional)", key="print_q")
+        uni_p = list(st.session_state.my_formulas) + [f for fs in FORMULAS.values() for f in fs]
+        groups = {s_: filter_formulas(mine_for(s_) + FORMULAS.get(s_, []), q_p, uni_p) for s_ in subs}
+        total = sum(len(v) for v in groups.values())
+        st.download_button(f"🖨️ Download printable cheat sheet ({total} formulas; open it, then Ctrl+P)",
+                           cheat_sheet_html(groups).encode("utf-8"), "cheat_sheet.html", "text/html")
 
 DISTS = {
     "Normal": dict(kind="c", latex=r"f(x)=\frac{1}{\sigma\sqrt{2\pi}}e^{-\frac{(x-\mu)^2}{2\sigma^2}}"),
@@ -2269,6 +3549,325 @@ def sample_data() -> pd.DataFrame:
     })
 
 
+# --------------------------------------------------------------------------- #
+# 📈 Charts with "how to make it" guides (Stats Lab)
+# --------------------------------------------------------------------------- #
+PALETTE = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#14b8a6", "#f97316", "#64748b", "#ec4899", "#84cc16"]
+
+
+def _fmt(v: float) -> str:
+    return f"{v:g}" if abs(v - round(v)) > 1e-9 else str(int(round(v)))
+
+
+def freq_table(x, k: int) -> tuple:
+    """Grouped frequency table. Returns (DataFrame, info dict with boundaries, width, start)."""
+    x = pd.Series(x).dropna().astype(float)
+    n = len(x)
+    lo, hi = float(x.min()), float(x.max())
+    integer = bool(np.allclose(x, np.round(x)))
+    raw = (hi - lo) / k if hi > lo else 1.0
+    mag = 10 ** np.floor(np.log10(raw))
+    width = next(m * mag for m in (1, 2, 2.5, 5, 10) if raw <= m * mag + 1e-12)
+    if integer:
+        width = max(1.0, float(np.ceil(width)))
+    start = float(np.floor(lo / width) * width)
+    lowers = [start + i * width for i in range(k + 3) if start + i * width <= hi]
+    rows, cum = [], 0
+    for i, a in enumerate(lowers):
+        b = a + width
+        if integer:
+            f = int(((x >= a) & (x <= b - 1)).sum())
+            lb, ub, label = a - 0.5, b - 0.5, f"{_fmt(a)} – {_fmt(b - 1)}"
+        else:
+            last = i == len(lowers) - 1
+            f = int(((x >= a) & ((x <= b) if last else (x < b))).sum())
+            lb, ub, label = a, b, f"{_fmt(a)} – under {_fmt(b)}"
+        cum += f
+        rows.append({"Class": label, "Lower boundary": lb, "Upper boundary": ub, "Midpoint (x)": (lb + ub) / 2,
+                     "Frequency (f)": f, "Relative f": f / n, "Percent": 100 * f / n, "Cumulative f (less than)": cum})
+    tbl = pd.DataFrame(rows)
+    tbl["Cumulative f (more than)"] = n - tbl["Cumulative f (less than)"] + tbl["Frequency (f)"]
+    return tbl, {"n": n, "width": width, "integer": integer, "min": lo, "max": hi}
+
+
+def _style(fig, title: str, xt: str, yt: str, height: int = 430):
+    fig.update_layout(template="plotly_white", height=height, title=dict(text=title, x=0.01, font=dict(size=17)),
+                      xaxis_title=xt, yaxis_title=yt, margin=dict(l=10, r=10, t=55, b=10), font=dict(size=13),
+                      legend=dict(orientation="h", y=-0.2), bargap=0)
+    fig.update_xaxes(showline=True, linecolor="#334155", ticks="outside", gridcolor="#eef2f7")
+    fig.update_yaxes(showline=True, linecolor="#334155", ticks="outside", gridcolor="#eef2f7", rangemode="tozero")
+    return fig
+
+
+def axis_box(x_text: str, y_text: str) -> None:
+    st.info(f"**↔️ x-axis (horizontal):** {x_text}  \n**↕️ y-axis (vertical):** {y_text}")
+
+
+def how_to(steps: list, tips: str = "") -> None:
+    with st.expander("📘 How to make this chart yourself (step by step)", expanded=False):
+        for i, s_ in enumerate(steps, 1):
+            st.markdown(f"**Step {i}.** {s_}")
+        if tips:
+            st.caption("💡 " + tips)
+
+
+def charts_section(df: pd.DataFrame, num: list, cat: list) -> None:
+    kinds = ["📊 Histogram", "📉 Frequency polygon", "📈 Ogive (cumulative frequency)", "📶 Bar chart",
+             "🥧 Pie chart", "📦 Box plot", "🔵 Scatter + regression line"]
+    kind = st.radio("Chart", kinds, horizontal=True, key="chart_kind")
+    grouped = kind.split(" ", 1)[1].split(" (")[0] in ("Histogram", "Frequency polygon", "Ogive")
+    if grouped:
+        c1, c2 = st.columns([2, 1])
+        col = c1.selectbox("Data column (numbers)", num, index=len(num) - 1, key="grp_col")
+        x = df[col].dropna()
+        sturges = int(np.ceil(1 + 3.322 * np.log10(max(2, len(x)))))
+        k = c2.slider("Number of classes", 3, 15, min(15, max(3, sturges)), key="grp_k",
+                      help=f"Sturges' rule suggests k = 1 + 3.322·log₁₀(n) ≈ {sturges} for n = {len(x)}.")
+        tbl, inf = freq_table(x, k)
+        with st.expander("📋 Frequency distribution table (used for this chart)", expanded=True):
+            show = tbl.copy()
+            for c_ in ["Lower boundary", "Upper boundary", "Midpoint (x)"]:
+                show[c_] = show[c_].map(_fmt)
+            show["Relative f"] = show["Relative f"].map(lambda v: f"{v:.3f}")
+            show["Percent"] = show["Percent"].map(lambda v: f"{v:.1f}%")
+            st.dataframe(show, hide_index=True, **WIDE)
+            st.caption(f"n = {inf['n']} · range = {_fmt(inf['max'])} − {_fmt(inf['min'])} = {_fmt(inf['max'] - inf['min'])} · "
+                       f"k = {k} classes (Sturges ≈ {sturges}) · class width h = range ÷ k, rounded up = **{_fmt(inf['width'])}**"
+                       + (" · whole-number data, so boundaries are limits ± 0.5" if inf["integer"] else ""))
+        common_steps = [
+            f"Find the **range**: largest − smallest = {_fmt(inf['max'])} − {_fmt(inf['min'])} = {_fmt(inf['max'] - inf['min'])}.",
+            f"Choose the **number of classes** k (Sturges: k = 1 + 3.322·log₁₀ n ≈ {sturges}) and the **class width** "
+            f"h = range ÷ k, rounded up to a nice number (here {_fmt(inf['width'])}).",
+            "Write the classes, then **tally** each value into its class to get the **frequency f** (see the table above).",
+        ]
+        mean, med = float(x.mean()), float(x.median())
+        if kind.startswith("📊"):
+            axis_box(f"**{col}**, divided into classes: mark the **class boundaries** ({_fmt(tbl['Lower boundary'].iloc[0])}, "
+                     f"{_fmt(tbl['Upper boundary'].iloc[0])}, …) at equal spacing.",
+                     "**Frequency (f)**, how many values fall in each class. Start the scale at 0.")
+            show_curve = st.toggle("Show the normal curve", key="hist_curve")
+            fig = go.Figure()
+            fig.add_bar(x=tbl["Midpoint (x)"], y=tbl["Frequency (f)"], width=[inf["width"]] * len(tbl),
+                        marker=dict(color=tbl["Frequency (f)"], colorscale=[[0, "#93c5fd"], [1, "#1d4ed8"]],
+                                    line=dict(color="#1e293b", width=1.5)),
+                        text=tbl["Frequency (f)"], textposition="outside", name="Frequency",
+                        customdata=tbl["Class"], hovertemplate="Class %{customdata}<br>f = %{y}<extra></extra>")
+            if show_curve and x.std() > 0:
+                xs = np.linspace(tbl["Lower boundary"].iloc[0], tbl["Upper boundary"].iloc[-1], 200)
+                fig.add_scatter(x=xs, y=stats.norm.pdf(xs, mean, x.std()) * len(x) * inf["width"], mode="lines",
+                                line=dict(color="#ef4444", width=3), name="Normal curve")
+            close = abs(mean - med) < 0.04 * max(1e-9, inf["max"] - inf["min"])
+            fig.add_vline(x=mean, line=dict(color="#dc2626", dash="dash", width=2),
+                          annotation_text=(f"mean {mean:.1f} · median {med:.1f}" if close else f"mean {mean:.1f}"),
+                          annotation_position="top right", annotation_font_color="#b91c1c")
+            fig.add_vline(x=med, line=dict(color="#16a34a", dash="dot", width=2),
+                          annotation_text="" if close else f"median {med:.1f}", annotation_position="top left",
+                          annotation_font_color="#15803d")
+            bounds = list(tbl["Lower boundary"]) + [tbl["Upper boundary"].iloc[-1]]
+            fig.update_xaxes(tickvals=bounds, ticktext=[_fmt(b) for b in bounds])
+            _style(fig, f"Histogram of {col}", f"{col} (class boundaries)", "Frequency (f)")
+            fig.update_yaxes(range=[0, tbl["Frequency (f)"].max() * 1.18])
+            st.plotly_chart(fig, **WIDE)
+            how_to(common_steps + [
+                "Draw the axes: **x-axis = class boundaries** of the variable, **y-axis = frequency**, starting at 0. "
+                "Use equal spacing.",
+                "For each class draw a **bar from its lower to its upper boundary**, as high as its frequency. "
+                "Bars **touch each other** (no gaps), because the data is continuous.",
+                "Add a **title** and **label both axes** with units, e.g. 'Marks' and 'Number of students'.",
+                "Read the shape: a tall middle means symmetric; a long tail to the right means right-skewed.",
+            ], "Histogram ≠ bar chart: a histogram is for numbers grouped into classes (bars touch); a bar chart "
+               "is for categories (bars have gaps).")
+        elif kind.startswith("📉"):
+            axis_box(f"**Midpoints** of the classes of **{col}** (x = (lower + upper) ÷ 2).",
+                     "**Frequency (f)** of each class.")
+            over = st.toggle("Draw it over the histogram", value=True, key="poly_over")
+            w = inf["width"]
+            px_ = [tbl["Midpoint (x)"].iloc[0] - w] + list(tbl["Midpoint (x)"]) + [tbl["Midpoint (x)"].iloc[-1] + w]
+            py_ = [0] + list(tbl["Frequency (f)"]) + [0]
+            fig = go.Figure()
+            if over:
+                fig.add_bar(x=tbl["Midpoint (x)"], y=tbl["Frequency (f)"], width=[w] * len(tbl), name="Histogram",
+                            marker=dict(color="rgba(59,130,246,0.25)", line=dict(color="#94a3b8", width=1)))
+            fig.add_scatter(x=px_, y=py_, mode="lines+markers+text", name="Frequency polygon",
+                            line=dict(color="#7c3aed", width=3), marker=dict(size=9, color="#7c3aed"),
+                            text=[""] + [str(v) for v in tbl["Frequency (f)"]] + [""], textposition="top center")
+            _style(fig, f"Frequency polygon of {col}", f"{col} (class midpoints)", "Frequency (f)")
+            st.plotly_chart(fig, **WIDE)
+            how_to(common_steps + [
+                "Work out each class **midpoint** = (lower limit + upper limit) ÷ 2 (column 'Midpoint' in the table).",
+                "Draw the axes: **x-axis = midpoints**, **y-axis = frequency**.",
+                "Plot a point at (**midpoint, frequency**) for every class.",
+                "Add one extra point with frequency **0** half a class **before** the first class and **after** the last "
+                "class, so the polygon touches the x-axis at both ends.",
+                "Join all the points with **straight lines**. Label the axes and add a title.",
+            ], "Polygons are great for comparing two groups on the same axes (e.g. section A vs section B).")
+        else:
+            axis_box(f"**Class boundaries** of **{col}**: the *upper* boundaries for a less-than ogive, "
+                     "the *lower* boundaries for a more-than ogive.",
+                     f"**Cumulative frequency**, the running total (from 0 up to n = {inf['n']}).")
+            which = st.radio("Type", ["Less-than ogive", "More-than ogive", "Both (they cross at the median)"],
+                             horizontal=True, key="ogive_type")
+            fig = go.Figure()
+            n = inf["n"]
+            lx = [tbl["Lower boundary"].iloc[0]] + list(tbl["Upper boundary"])
+            ly = [0] + list(tbl["Cumulative f (less than)"])
+            mx = list(tbl["Lower boundary"]) + [tbl["Upper boundary"].iloc[-1]]
+            my = list(tbl["Cumulative f (more than)"]) + [0]
+            if which != "More-than ogive":
+                fig.add_scatter(x=lx, y=ly, mode="lines+markers", name="Less-than ogive",
+                                line=dict(color="#2563eb", width=3, shape="spline", smoothing=0.6), marker=dict(size=8))
+            if which != "Less-than ogive":
+                fig.add_scatter(x=mx, y=my, mode="lines+markers", name="More-than ogive",
+                                line=dict(color="#ea580c", width=3, shape="spline", smoothing=0.6), marker=dict(size=8))
+            med_x = float(np.interp(n / 2, ly, lx))
+            fig.add_hline(y=n / 2, line=dict(color="#16a34a", dash="dot"), annotation_text=f"n/2 = {n / 2:g}",
+                          annotation_position="bottom right")
+            fig.add_vline(x=med_x, line=dict(color="#16a34a", dash="dot"),
+                          annotation_text=f"median ≈ {med_x:.2f}", annotation_position="top left")
+            if which == "Less-than ogive":
+                for q_, lab in ((0.25, "Q1"), (0.75, "Q3")):
+                    qx = float(np.interp(q_ * n, ly, lx))
+                    fig.add_scatter(x=[qx], y=[q_ * n], mode="markers+text", text=[f"{lab} ≈ {qx:.1f}"],
+                                    textposition="middle right", marker=dict(size=10, color="#16a34a", symbol="diamond"),
+                                    showlegend=False)
+            _style(fig, f"Ogive of {col}", f"{col} (class boundaries)", "Cumulative frequency")
+            st.plotly_chart(fig, **WIDE)
+            st.caption(f"Reading the graph: go across from n/2 = {n / 2:g} to the curve, then straight down: the median ≈ "
+                       f"**{med_x:.2f}** (exact median of the data = {med:.2f}).")
+            how_to(common_steps + [
+                "Make the **cumulative frequency** column: keep adding the frequencies (running total). "
+                "The last value equals n.",
+                "**Less-than ogive:** x-axis = **upper class boundaries**, y-axis = **cumulative frequency**. Start with the "
+                "point (first lower boundary, 0), then plot (upper boundary, cumulative f) for every class.",
+                "**More-than ogive:** plot (lower boundary, 'more than' cumulative f), going **down** to 0 at the last "
+                "upper boundary.",
+                "Join the points with a **smooth curve** (or straight lines). Label the axes and add a title.",
+                "To find the **median**: draw a line across from **n/2** to the curve and then down to the x-axis. "
+                "For **Q1** use n/4 and for **Q3** use 3n/4. The less-than and more-than ogives **cross at the median**.",
+            ], "Always plot cumulative frequency at the class BOUNDARY, not the midpoint.")
+        with st.expander("🐍 Python code for this chart"):
+            st.code(f"""import numpy as np, pandas as pd, matplotlib.pyplot as plt
+x = df['{col}'].dropna()
+k = {k}                                    # number of classes
+edges = np.arange({_fmt(tbl['Lower boundary'].iloc[0])}, {_fmt(tbl['Upper boundary'].iloc[-1])} + 1e-9, {_fmt(inf['width'])})
+f, edges = np.histogram(x, bins=edges)     # frequencies
+plt.hist(x, bins=edges, edgecolor='black')            # histogram
+mid = (edges[:-1] + edges[1:]) / 2
+plt.plot(mid, f, marker='o')                           # frequency polygon
+plt.figure(); plt.plot(edges, np.r_[0, f.cumsum()], marker='o')   # less-than ogive
+plt.xlabel('{col}'); plt.ylabel('Frequency'); plt.show()""", language="python")
+        return
+
+    if kind.startswith("📶") or kind.startswith("🥧"):
+        if not cat:
+            st.info("This chart needs a column with categories (e.g. section A/B, gender, passed yes/no).")
+            return
+        c1, c2, c3 = st.columns(3)
+        cx = c1.selectbox("Categories (x-axis)", cat, key="bar_cat")
+        measure = c2.selectbox("Bar height (y-axis)", ["Count of rows", "Mean of a column", "Sum of a column"], key="bar_measure") \
+            if kind.startswith("📶") else "Count of rows"
+        ny = c3.selectbox("Numeric column", num, index=len(num) - 1, key="bar_num") if measure != "Count of rows" else None
+        if measure == "Count of rows":
+            data = df[cx].astype(str).value_counts().sort_index()
+            ylab = "Frequency (count)"
+        elif measure.startswith("Mean"):
+            data = df.groupby(df[cx].astype(str))[ny].mean().round(2)
+            ylab = f"Mean {ny}"
+        else:
+            data = df.groupby(df[cx].astype(str))[ny].sum().round(2)
+            ylab = f"Total {ny}"
+        if kind.startswith("📶"):
+            sort = st.toggle("Sort from highest to lowest", key="bar_sort")
+            if sort:
+                data = data.sort_values(ascending=False)
+            axis_box(f"**{cx}**: one bar per category, all bars the **same width**, with **gaps** between them.",
+                     f"**{ylab}**, the height of each bar. Start the scale at 0.")
+            fig = go.Figure(go.Bar(x=list(data.index), y=list(data.values),
+                                   marker=dict(color=PALETTE[:len(data)] * (len(data) // len(PALETTE) + 1),
+                                               line=dict(color="#1e293b", width=1)),
+                                   text=[_fmt(v) for v in data.values], textposition="outside"))
+            _style(fig, f"Bar chart: {ylab} by {cx}", cx, ylab)
+            fig.update_layout(bargap=0.35)
+            fig.update_yaxes(range=[0, float(max(data.values)) * 1.18 if len(data) else 1])
+            st.plotly_chart(fig, **WIDE)
+            st.dataframe(pd.DataFrame({cx: data.index, ylab: data.values}), hide_index=True)
+            how_to([
+                f"Count (or average) the data for each category of **{cx}**. This gives the small table under the chart.",
+                f"Draw the axes: **x-axis = categories** ({cx}), **y-axis = {ylab.lower()}**, starting at 0 with equal steps.",
+                "Draw one **bar per category**: all bars the same width, with **equal gaps** between them.",
+                "Make each bar as tall as its value, and write the value on top.",
+                "Add a **title** and **label both axes**. Use a legend or colours only if they add meaning.",
+            ], "Bar chart = categories with gaps between bars. Histogram = number classes with bars touching.")
+        else:
+            axis_box("A pie chart has **no axes**: the whole circle = all the data (100% or 360°).",
+                     f"Each **slice** = one category of **{cx}**, with angle = (f ÷ n) × 360°.")
+            n = int(data.sum())
+            fig = go.Figure(go.Pie(labels=list(data.index), values=list(data.values), hole=0.35,
+                                   marker=dict(colors=PALETTE, line=dict(color="white", width=2)),
+                                   textinfo="label+percent", pull=[0.03] * len(data)))
+            fig.update_layout(template="plotly_white", height=420, title=dict(text=f"Pie chart of {cx}", x=0.01),
+                              margin=dict(l=10, r=10, t=55, b=10))
+            st.plotly_chart(fig, **WIDE)
+            st.dataframe(pd.DataFrame({cx: data.index, "Frequency f": data.values,
+                                       "Percent": [f"{100 * v / n:.1f}%" for v in data.values],
+                                       "Angle (°)": [f"{360 * v / n:.1f}" for v in data.values]}), hide_index=True)
+            how_to([f"Count each category of **{cx}** to get its frequency f (total n = {n}).",
+                    "Work out each **angle** = (f ÷ n) × 360° (see the table). The angles add up to 360°.",
+                    "Draw a circle and a starting radius, then use a **protractor** to draw each slice's angle in turn.",
+                    "Label every slice with the category and its percentage, and add a title."],
+                   "Use a pie chart only when the parts make up one whole and there are just a few categories (≤ 6).")
+        return
+
+    if kind.startswith("📦"):
+        col = st.selectbox("Column (numbers)", num, index=len(num) - 1, key="box_col")
+        grp = st.selectbox("Compare groups (optional)", ["(none)"] + cat, key="box_grp")
+        axis_box("**Groups** being compared (or just the one variable).",
+                 f"**{col}**: the box runs from Q1 to Q3, the line inside is the median, whiskers reach the smallest and "
+                 "largest values that are not outliers.")
+        fig = go.Figure()
+        groups_ = [("All", df[col].dropna())] if grp == "(none)" else [(str(g), sub[col].dropna()) for g, sub in df.groupby(grp)]
+        for i, (g, v) in enumerate(groups_):
+            fig.add_box(y=v, name=g, boxpoints="outliers", marker_color=PALETTE[i % len(PALETTE)], boxmean=True)
+        _style(fig, f"Box plot of {col}" + ("" if grp == "(none)" else f" by {grp}"), grp if grp != "(none)" else "", col)
+        st.plotly_chart(fig, **WIDE)
+        v = df[col].dropna()
+        q1, q2, q3 = v.quantile([0.25, 0.5, 0.75])
+        iqr = q3 - q1
+        st.caption(f"Five-number summary: min {v.min():g} · Q1 {q1:g} · median {q2:g} · Q3 {q3:g} · max {v.max():g} · "
+                   f"IQR = {iqr:g} · outlier fences: {q1 - 1.5 * iqr:g} and {q3 + 1.5 * iqr:g}")
+        how_to(["Sort the data and find the **five-number summary**: minimum, Q1, median, Q3, maximum.",
+                "Draw a number line (the axis) covering all the values.",
+                "Draw a **box from Q1 to Q3** and a line inside it at the **median**.",
+                "Compute **IQR = Q3 − Q1** and the fences Q1 − 1.5·IQR and Q3 + 1.5·IQR. Points outside are **outliers** (dots).",
+                "Draw the **whiskers** from the box to the smallest and largest values inside the fences.",
+                "Compare groups by drawing their boxes side by side on the same axis."])
+        return
+
+    cx = st.selectbox("x-axis: explanatory variable (cause)", num, key="sx")
+    cy = st.selectbox("y-axis: response variable (effect)", num, index=len(num) - 1, key="sy")
+    axis_box(f"**{cx}**, the variable you think *explains* or *predicts* (independent variable).",
+             f"**{cy}**, the variable that *responds* (dependent variable).")
+    d2 = df[[cx, cy]].dropna()
+    fig = go.Figure(go.Scatter(x=d2[cx], y=d2[cy], mode="markers", name="data",
+                               marker=dict(size=10, color="#3b82f6", opacity=0.75, line=dict(color="white", width=1))))
+    if len(d2) > 2 and d2[cx].nunique() > 1:
+        lr = stats.linregress(d2[cx], d2[cy])
+        xs = np.linspace(d2[cx].min(), d2[cx].max(), 50)
+        fig.add_scatter(x=xs, y=lr.intercept + lr.slope * xs, mode="lines", name="regression line",
+                        line=dict(color="#ef4444", width=3))
+        st.caption(f"ŷ = {lr.intercept:.3f} + {lr.slope:.3f}·x   ·   r = {lr.rvalue:.3f}   ·   R² = {lr.rvalue ** 2:.3f}")
+    _style(fig, f"{cy} vs {cx}", cx, cy)
+    fig.update_yaxes(rangemode="normal")
+    st.plotly_chart(fig, **WIDE)
+    how_to([f"Decide which variable goes where: the **cause / predictor** ({cx}) on the **x-axis**, the "
+            f"**effect / response** ({cy}) on the **y-axis**.",
+            "Choose scales that cover the smallest to largest values of each variable (they need not start at 0).",
+            "Plot one **dot per row** at (x, y). Do not join the dots.",
+            "Describe the pattern: direction (up/down), form (straight/curved), strength, and any outliers.",
+            "For the **regression line** ŷ = b₀ + b₁x: find b₁ and b₀ (see the 📐 Cheat Sheet), plot two points on the line, "
+            "and join them with a ruler."])
+
+
 def decision(p: float, alpha: float) -> str:
     return (f"p = {p:.4g} < α = {alpha} → **reject H₀** (statistically significant)." if p < alpha
             else f"p = {p:.4g} ≥ α = {alpha} → **fail to reject H₀** (not statistically significant).")
@@ -2294,8 +3893,10 @@ def page_stats_lab():
     if not num:
         st.error("The file needs at least one numeric column.")
         return
-    t1, t2, t3 = st.tabs(["📋 Descriptive stats", "📈 Charts", "🧪 Hypothesis tests"])
-    with t1:
+    sections = ["📋 Descriptive stats", "📈 Charts (with how-to guides)", "🧪 Hypothesis tests"]
+    sec = st.radio("Section", sections, horizontal=True, key="stats_section", label_visibility="collapsed")
+    st.divider()
+    if sec == sections[0]:
         col = st.selectbox("Column", num, key="desc_col")
         x = df[col].dropna()
         q1, q3 = x.quantile(0.25), x.quantile(0.75)
@@ -2317,35 +3918,9 @@ def page_stats_lab():
         with st.expander("Python code"):
             st.code(f"x = df['{col}'].dropna()\nprint(x.describe())\nprint('variance', x.var())\n"
                     f"from scipy import stats\nprint('skew', stats.skew(x))", language="python")
-    with t2:
-        kind = st.radio("Chart", ["Histogram", "Box plot", "Scatter + regression line"], horizontal=True)
-        fig = go.Figure()
-        if kind == "Histogram":
-            col = st.selectbox("Column", num, key="hist_col")
-            fig.add_histogram(x=df[col].dropna(), nbinsx=20)
-            fig.update_layout(xaxis_title=col, yaxis_title="count")
-        elif kind == "Box plot":
-            col = st.selectbox("Column", num, key="box_col")
-            grp = st.selectbox("Group by (optional)", ["(none)"] + cat, key="box_grp")
-            if grp == "(none)":
-                fig.add_box(y=df[col].dropna(), name=col, boxpoints="outliers")
-            else:
-                for g, sub in df.groupby(grp):
-                    fig.add_box(y=sub[col].dropna(), name=str(g), boxpoints="outliers")
-        else:
-            cx = st.selectbox("X", num, key="sx")
-            cy = st.selectbox("Y", num, index=len(num) - 1, key="sy")
-            d2 = df[[cx, cy]].dropna()
-            fig.add_scatter(x=d2[cx], y=d2[cy], mode="markers", name="data")
-            if len(d2) > 2 and d2[cx].nunique() > 1:
-                lr = stats.linregress(d2[cx], d2[cy])
-                xs = np.linspace(d2[cx].min(), d2[cx].max(), 50)
-                fig.add_scatter(x=xs, y=lr.intercept + lr.slope * xs, mode="lines", name="regression line")
-                st.caption(f"ŷ = {lr.intercept:.3f} + {lr.slope:.3f}·x   ·   r = {lr.rvalue:.3f}   ·   R² = {lr.rvalue ** 2:.3f}")
-            fig.update_layout(xaxis_title=cx, yaxis_title=cy)
-        fig.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10))
-        st.plotly_chart(fig, **WIDE)
-    with t3:
+    if sec == sections[1]:
+        charts_section(df, num, cat)
+    if sec == sections[2]:
         tests = ["One-sample t-test", "Two-sample t-test (Welch)", "Paired t-test", "One-way ANOVA",
                  "Correlation (Pearson & Spearman)", "Simple linear regression", "Chi-square test of independence"]
         test = st.selectbox("Test", tests)
@@ -2445,25 +4020,59 @@ def page_stats_lab():
 
 def page_exam():
     st.title("📝 Exam Mode")
-    st.caption("A timed mock test like the real paper. Wrong answers become weak topics in your planner.")
+    st.caption("A timed mock test like the real paper. Your score on every topic is saved and the "
+               "📅 Exam Planner uses it to decide which topics need the most time.")
     if st.session_state.exam_qs is None:
-        c1, c2 = st.columns(2)
-        subject = c1.selectbox("Subject", SUBJECTS + ["Mixed (math + stats)"])
-        diff = c2.selectbox("Difficulty", ["easy", "medium", "hard (exam level)"], index=1)
-        topics = st.text_input("Topics (optional)", placeholder="e.g. Bayes' theorem, normal distribution, eigenvalues")
-        c3, c4 = st.columns(2)
-        n = c3.slider("Questions", 5, 20, 10)
-        minutes = c4.slider("Time limit (minutes)", 5, 60, max(5, int(n * 1.5)))
-        if st.button("▶️ Start exam", type="primary") and need_ai():
+        kind = st.radio("Type of test", ["📝 Mock test", "🩺 Diagnostic test on my planner topics"],
+                        horizontal=True, key="exam_kind")
+        if kind.startswith("🩺"):
+            tdf = st.session_state.topics_df
+            names = [str(t) for t in tdf["Topic"] if str(t).strip() and str(t).lower() != "nan"]
+            st.markdown("Checks each topic from your **📅 Exam Planner** with a few questions, so the planner can see "
+                        "which topics are **Weak**, **Okay** or **Strong**.")
+            chosen = st.multiselect("Topics to test", names, default=names[:10], key="diag_topics")
+            c3, c4 = st.columns(2)
+            per = c3.slider("Questions per topic", 1, 3, 2)
+            n = max(1, len(chosen) * per)
+            minutes = c4.slider("Time limit (minutes)", 5, 60, min(60, max(5, int(n * 1.2))))
+            st.caption(f"{n} questions in total.")
+            if n > 24:
+                st.warning("That's a lot of questions for the free tier. Pick up to 12 topics or 1–2 questions per topic.")
+            go = st.button("▶️ Start diagnostic test", type="primary", disabled=not chosen or n > 24, key="start_diag")
+            ctx_topics = "; ".join(chosen)
+            diff, ctx, extra = "mixed easy and medium", f"Topics: {ctx_topics}.", DIAG_SYSTEM_EXTRA.format(k=per, topics=ctx_topics)
+        else:
+            c1, c2 = st.columns(2)
+            subject = c1.selectbox("Subject", SUBJECTS + ["Mixed (math + stats)"], key="exam_subject")
+            diff = c2.selectbox("Difficulty", ["easy", "medium", "hard (exam level)"], index=1)
+            topics = st.text_input("Topics (optional)", placeholder="e.g. Bayes' theorem, normal distribution, eigenvalues",
+                                   key="exam_topics")
+            c3, c4 = st.columns(2)
+            n = c3.slider("Questions", 5, 20, 10)
+            minutes = c4.slider("Time limit (minutes)", 5, 60, max(5, int(n * 1.5)))
+            go = st.button("▶️ Start exam", type="primary", key="start_exam")
+            ctx, extra, chosen = f"Subject: {subject}. Topics: {topics or 'the main topics of the course'}.", "", []
+        if go and need_ai():
             started = False
             with st.spinner("Writing your paper…"):
                 try:
-                    ctx = f"Subject: {subject}. Topics: {topics or 'the main topics of the course'}."
-                    st.session_state.exam_qs = generate_quiz(ctx, n, diff)
+                    qs = generate_quiz(ctx + extra, n, diff)
+                    if chosen:  # map AI topic labels back onto the planner's topic names
+                        for i_q, q in enumerate(qs):
+                            exact = [t for t in chosen if q["topic"].strip().lower() == t.lower()]
+                            overlap = max(chosen, key=lambda t: len(_words(q["topic"]) & _words(t)))
+                            if exact:
+                                q["topic"] = exact[0]
+                            elif _words(q["topic"]) & _words(overlap):
+                                q["topic"] = overlap
+                            else:  # questions come in topic order: k per topic
+                                q["topic"] = chosen[min(len(chosen) - 1, i_q // max(1, per))]
+                    st.session_state.exam_qs = qs
+                    st.session_state.exam_is_diag = bool(chosen)
                     st.session_state.exam_end = time.time() + minutes * 60
                     st.session_state.exam_minutes = minutes
                     st.session_state.pop("exam_result", None)
-                    for i in range(25):
+                    for i in range(40):
                         st.session_state.pop(f"exam_q{i}", None)
                     started = True
                 except Exception as e:
@@ -2498,15 +4107,28 @@ def page_exam():
         return int(over // 60) + 1 if over > 0 else 0
 
     render_quiz(st.session_state.exam_qs, "exam", "Exam Mode", late)
-    if st.button("🔁 New exam"):
+    if st.button("🔁 New exam", key="new_exam"):
         st.session_state.exam_qs = None
         st.session_state.pop("exam_result", None)
         st.rerun()
-    if finished and st.session_state.weak_topics:
-        st.caption("Your weak topics were saved. Open 📅 Exam Planner to add them to your plan.")
+    if st.session_state.get("exam_result") is not None:
+        res = st.session_state.get("exam_result") or {}
+        by = {}
+        for q, c in zip(st.session_state.exam_qs, res.get("correct", [])):
+            by.setdefault(q["topic"], [0, 0])
+            by[q["topic"]][0] += int(c)
+            by[q["topic"]][1] += 1
+        if by:
+            st.subheader("Your level on each topic")
+            rows = [{"Topic": t, "Score": f"{a}/{b}", "Percent": round(100 * a / b), "Level": level_from_score(a, b)}
+                    for t, (a, b) in by.items()]
+            st.dataframe(pd.DataFrame(rows).sort_values("Percent"), hide_index=True, **WIDE)
+        st.button("📅 Make my study plan from these results", type="primary", on_click=go_page,
+                  args=("📅 Exam Planner",), kwargs={"conf_source": "📝 From my test results"})
 
 
-ROUTES = dict(zip(PAGES, [page_home, page_planner, page_study_pack, page_solver, page_cheatsheet,
-                          page_probability, page_tables, page_stats_lab, page_exam]))
+ROUTES = {"🏠 Home": page_home, "📂 Study Pack": page_study_pack, "🧮 Solver": page_solver,
+          "📐 Cheat Sheet": page_cheatsheet, "🎲 Probability Lab": page_probability, "📋 Stat Tables": page_tables,
+          "📊 Stats Lab": page_stats_lab, "📝 Exam Mode": page_exam, "📅 Exam Planner": page_planner}
 ROUTES[page]()
 st.sidebar.caption("Made with Streamlit · Groq · SymPy · SciPy — all free.")
