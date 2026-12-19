@@ -6,7 +6,8 @@ Calculus · Linear Algebra · Discrete Math · Probability · Statistics
 Pages
   🏠 Home ............. dashboard: exam countdown, plan progress, quiz scores
   📅 Exam Planner ..... day-by-day schedule, weak topics first, spaced revision
-  📂 Study Pack ....... upload PDF / PPTX -> summary, concepts, formulas,
+  📂 Study Pack ....... upload PDF / PPTX (typed or SCANNED), photos of notes
+                         (AI vision OCR, camera too) or typed/pasted text -> summary, concepts, formulas,
                          solved examples, NEW similar practice problems
                          (same style, a bit more technical, with solutions),
                          quiz, flashcards, likely questions, "ask your notes"
@@ -162,6 +163,103 @@ def list_models(api_key: str) -> list:
         return FALLBACK_MODELS
 
 
+# --------------------------------------------------------------------------- #
+# 🔍 Reading scanned pages and photos with a free Groq vision model
+# --------------------------------------------------------------------------- #
+VISION_CANDIDATES = ["qwen/qwen3.8-27b", "qwen/qwen3.6-27b",
+                     "meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+OCR_PROMPT = ("You are an OCR engine for university math and statistics notes (typed, scanned or handwritten). "
+              "Transcribe ALL the text on this page exactly, in reading order. Write every math expression in "
+              "LaTeX inside $...$ (e.g. $\\bar{x}=\\frac{1}{n}\\sum x_i$). Keep headings, question numbers and "
+              "tables (as markdown tables). If a word is unreadable write [unclear]. Do NOT solve, explain or add "
+              "anything. Output only the transcription.")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def vision_models(api_key: str) -> list:
+    """Vision-capable models this key can use, best first (falls back to the known list)."""
+    try:
+        ids = {m.id for m in Groq(api_key=api_key).models.list().data}
+    except Exception:
+        ids = set()
+    found = [m for m in VISION_CANDIDATES if m in ids]
+    found += sorted(m for m in ids if m not in found and re.search(r"vision|llama-4|qwen3\.\d+-\d+b|-vl", m.lower()))
+    return found or VISION_CANDIDATES
+
+
+def image_to_b64(data: bytes, max_side: int = 1600) -> str:
+    """Shrink/convert an image to a compact JPEG (base64) suitable for the vision API."""
+    import base64
+    from PIL import Image, ImageOps
+
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def pdf_page_images(data: bytes, page_numbers: list) -> list:
+    """Render chosen PDF pages (0-based) to PNG bytes with pypdfium2 (free, no system install)."""
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(data)
+    out = []
+    for i in page_numbers:
+        if 0 <= i < len(pdf):
+            pil = pdf[i].render(scale=2).to_pil()
+            buf = io.BytesIO()
+            pil.save(buf, format="PNG")
+            out.append(buf.getvalue())
+    return out
+
+
+def ocr_image(data: bytes) -> str:
+    """Read one page image with the first vision model that works."""
+    key = st.session_state.get("groq_key", "")
+    if not key:
+        raise RuntimeError("Add your Groq API key in the sidebar to use AI features.")
+    client = Groq(api_key=key, max_retries=3)
+    b64 = image_to_b64(data)
+    content = [{"type": "text", "text": OCR_PROMPT},
+               {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]
+    last = None
+    models = vision_models(key)
+    preferred = st.session_state.get("vision_model")
+    if preferred in models:
+        models = [preferred] + [m for m in models if m != preferred]
+    for model in models:
+        for extra in ({"reasoning_effort": "none"}, {}):
+            try:
+                resp = client.chat.completions.create(model=model, messages=[{"role": "user", "content": content}],
+                                                      temperature=0, max_tokens=4000, **extra)
+                text = resp.choices[0].message.content or ""
+                text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+                st.session_state.vision_model = model
+                return text
+            except Exception as e:
+                last = e
+                low = str(e).lower()
+                if "reasoning" in low and extra:
+                    continue  # this model doesn't accept reasoning_effort: retry without it
+                if "401" in str(e) or "invalid api key" in low or "429" in str(e) or "rate limit" in low:
+                    raise
+                break  # try the next model
+    raise RuntimeError(f"No vision model could read the image ({str(last)[:150]}).")
+
+
+def ocr_many(images: list, labels: list) -> list:
+    """OCR a list of images with a progress bar. Returns [(label, text)]."""
+    pages = []
+    bar = st.progress(0.0, text="Reading pages with AI…")
+    for i, (img, label) in enumerate(zip(images, labels)):
+        bar.progress(i / len(images), text=f"Reading {label} ({i + 1} of {len(images)})…")
+        pages.append((label, ocr_image(img)))
+    bar.progress(1.0, text="All pages read.")
+    return pages
+
+
 def lang_rule() -> str:
     if st.session_state.get("language") == "Roman Urdu":
         return ("Write every explanation in simple Roman Urdu (Urdu written with English letters). "
@@ -181,13 +279,18 @@ def _parse_json(raw: str) -> dict:
         return json.loads(m.group(0))
 
 
+MATH_RULE = ("\nFORMATTING RULE: in every text field, put ALL math inside dollar signs, e.g. "
+             "$\\mu_{\\bar{x}} = \\mu$ or $\\sigma^2/n$. Never write a LaTeX command outside $...$. "
+             "Fields named math, latex or final_latex hold LaTeX WITHOUT dollar signs.")
+
+
 def llm_json(system: str, user: str, temperature: float = 0.3, max_tokens: int = 6000) -> dict:
     key = st.session_state.get("groq_key", "")
     if not key:
         raise RuntimeError("Add your Groq API key in the sidebar to use AI features.")
     client = Groq(api_key=key, max_retries=4)
     messages = [
-        {"role": "system", "content": system + "\n" + lang_rule() + "\nReturn ONLY valid JSON."},
+        {"role": "system", "content": system + "\n" + lang_rule() + MATH_RULE + "\nReturn ONLY valid JSON."},
         {"role": "user", "content": user},
     ]
     kwargs = dict(model=st.session_state.model, messages=messages, temperature=temperature, max_tokens=max_tokens)
@@ -197,7 +300,7 @@ def llm_json(system: str, user: str, temperature: float = 0.3, max_tokens: int =
         if "response_format" not in str(e).lower() and "json" not in str(e).lower():
             raise
         resp = client.chat.completions.create(**kwargs)
-    return _parse_json(resp.choices[0].message.content)
+    return fix_math_all(_parse_json(resp.choices[0].message.content))
 
 
 def ai_error(e: Exception) -> str:
@@ -383,6 +486,96 @@ if (synth && synth.onvoiceschanged !== undefined) synth.onvoiceschanged = () => 
 window.addEventListener('pagehide', () => synth && synth.cancel());
 render();
 </script>""", height=height)
+
+
+# --------------------------------------------------------------------------- #
+# Repair AI text where LaTeX was written without $...$ (so it shows as code)
+# --------------------------------------------------------------------------- #
+_MATHY = re.compile(r"\\[A-Za-z]+|[\^_]\{|[A-Za-z0-9)\]}][\^_][A-Za-z0-9({\\]")
+_OPS = {"=", "+", "-", "−", "<", ">", "≤", "≥", "\\le", "\\ge", "\\approx", "\\times", "\\cdot", "/"}
+
+
+def _is_math_token(tok: str) -> bool:
+    core = tok.strip(".,;:!?")
+    if re.search(r"\\[A-Za-z]+|[\^_]\{", core):
+        return True
+    if re.search(r"[A-Za-z0-9)\]}][\^_][A-Za-z0-9({]", core):
+        return len(core) <= 10 and not re.search(r"[A-Za-z]{3,}_|_[A-Za-z]{3,}", core)
+    return False
+
+
+def _simple(tok: str) -> bool:
+    core = tok.rstrip(".,;:!?")
+    return (len(core) <= 12 and bool(re.fullmatch(r"[A-Za-z0-9.()/+\-−*]+", core))
+            and core.count("(") == core.count(")") and not re.fullmatch(r"[A-Za-z]{3,}", core))
+
+
+def _wrap_run(tokens: list) -> str:
+    text = " ".join(tokens)
+    m = re.match(r"^(.*?)([.,;:!?]*)$", text, flags=re.S)
+    core, tail = (m.group(1), m.group(2)) if m else (text, "")
+    return f"${core}${tail}" if core.strip() else text
+
+
+def fix_math(text) -> str:
+    """Wrap bare LaTeX in $...$ so Streamlit renders it as math. Text already using $ is left alone."""
+    if not isinstance(text, str) or not text or "$" in text or not _MATHY.search(text):
+        return text
+    toks = [t for t in re.split(r"\s+", text) if t]
+    flags = [_is_math_token(t) for t in toks]
+    if not any(flags):
+        return text
+    changed = True
+    while changed:  # grow math runs over operators and the short values next to them
+        changed = False
+        for i, t in enumerate(toks):
+            if flags[i]:
+                continue
+            left = i > 0 and flags[i - 1]
+            right = i + 1 < len(toks) and flags[i + 1]
+            if t in _OPS and (left or right):
+                flags[i] = changed = True
+            elif _simple(t) and ((left and (toks[i - 1] in _OPS or toks[i - 1].rstrip(".,;:").endswith(("=", "+", "-"))))
+                                 or (right and toks[i + 1] in _OPS)):
+                flags[i] = changed = True
+    out, run = [], []
+    for t, f in zip(toks, flags):
+        if f:
+            run.append(t)
+            if re.search(r"[.,;:!?]$", t):
+                out.append(_wrap_run(run))
+                run = []
+        else:
+            if run:
+                out.append(_wrap_run(run))
+                run = []
+            out.append(t)
+    if run:
+        out.append(_wrap_run(run))
+    return " ".join(out)
+
+
+_RAW_KEYS = {"math", "latex", "final_latex", "verify", "teach", "say", "intro_teach", "outro_teach",
+             "intro", "outro", "expected", "expression", "matrix"}
+
+
+def fix_math_all(obj, key: str = ""):
+    """Apply fix_math to every display string in an AI reply (skips LaTeX-only and voice fields)."""
+    if key in _RAW_KEYS:
+        return obj
+    if isinstance(obj, str):
+        return fix_math(obj)
+    if isinstance(obj, list):
+        return [fix_math_all(x, key) for x in obj]
+    if isinstance(obj, dict):
+        return {k: fix_math_all(v, k) for k, v in obj.items()}
+    return obj
+
+
+def plain_label(text: str, n: int = 90) -> str:
+    """Short plain-text label (for expander titles) with math turned into words."""
+    t = speakable(fix_math(text))
+    return t if len(t) <= n else t[: n - 1].rsplit(" ", 1)[0] + "…"
 
 
 # --------------------------------------------------------------------------- #
@@ -1344,62 +1537,143 @@ def more_practice_tab(pack: dict) -> None:
                 voice_teacher_block(q["problem"], q["steps"], q["answer"], "mp")
 
 
-def page_study_pack():
-    st.title("📂 Study Pack from your slides / notes")
-    st.caption("Upload lecture slides (.pptx), notes or past papers (.pdf). MathMate reads them and builds "
-               "a summary, key concepts, formulas, solved examples, a quiz, flashcards and likely exam questions.")
-    up = st.file_uploader("Upload a file", type=["pdf", "pptx", "txt", "md"])
-    if up is None and not st.session_state.study_pack:
-        st.info("Scanned (photo) PDFs have no readable text. Use PDFs or slides with typed text.")
-        return
-    if up is not None:
+def build_pack_controls(pages: list, source_name: str) -> None:
+    """Show what was read and the Build button, for any input type."""
+    text_len = sum(len(t) for _, t in pages)
+    chunks = make_chunks(pages)
+    st.success(f"Ready: {len(pages)} page(s) · {text_len:,} characters · {len(chunks)} part(s).")
+    with st.expander("👀 See the text MathMate will use"):
+        for label, t in pages[:30]:
+            st.markdown(f"**{label}**")
+            st.markdown(t[:3000].replace("\n", "  \n") if t.strip() else "_(no text)_")
+    c1, c2 = st.columns(2)
+    if len(chunks) > 1:
+        max_parts = c1.slider("Parts to read (more = slower on the free tier)", 1, len(chunks), min(3, len(chunks)))
+    else:
+        max_parts = 1
+        c1.caption("Short material: it will be read in one go.")
+    n_quiz = c2.slider("Quiz questions", 3, 10, 5)
+    if st.button("✨ Build my study pack", type="primary") and need_ai():
+        parts = []
+        bar = st.progress(0.0, text="Reading…")
         try:
-            pages = extract_pages(up.name, up.getvalue())
-        except Exception as e:
-            st.error(f"Couldn't read the file: {e}")
-            return
-        text_len = sum(len(t) for _, t in pages)
-        if text_len < 100:
-            st.error("No readable text found. This file is probably scanned images. Try a typed PDF or the original slides.")
-            return
-        chunks = make_chunks(pages)
-        st.success(f"Read {len(pages)} pages/slides · {text_len:,} characters · {len(chunks)} part(s).")
-        c1, c2 = st.columns(2)
-        if len(chunks) > 1:
-            max_parts = c1.slider("Parts to read (more = slower on the free tier)", 1, len(chunks),
-                                  min(3, len(chunks)))
-        else:
-            max_parts = 1
-            c1.caption("Short file: it will be read in one go.")
-        n_quiz = c2.slider("Quiz questions", 3, 10, 5)
-        if st.button("✨ Build my study pack", type="primary") and need_ai():
-            parts = []
-            bar = st.progress(0.0, text="Reading…")
+            for i, ch in enumerate(chunks[:max_parts]):
+                bar.progress(i / (max_parts + 1), text=f"Reading part {i + 1} of {max_parts}…")
+                parts.append(llm_json(STUDY_SYSTEM, ch))
+            pack = merge_pack(parts)
+            bar.progress(max_parts / (max_parts + 1), text="Writing your quiz…")
+            context = "\n".join(pack["summary"]) + "\n" + "\n".join(
+                f"{c['term']}: {c['explanation']}" for c in pack["concepts"]) + "\n" + "\n".join(
+                f"{f['name']}: {f['latex']}" for f in pack["formulas"])
             try:
-                for i, ch in enumerate(chunks[:max_parts]):
-                    bar.progress(i / (max_parts + 1), text=f"Reading part {i + 1} of {max_parts}…")
-                    parts.append(llm_json(STUDY_SYSTEM, ch))
-                pack = merge_pack(parts)
-                bar.progress(max_parts / (max_parts + 1), text="Writing your quiz…")
-                context = "\n".join(pack["summary"]) + "\n" + "\n".join(
-                    f"{c['term']}: {c['explanation']}" for c in pack["concepts"]) + "\n" + "\n".join(
-                    f"{f['name']}: {f['latex']}" for f in pack["formulas"])
-                try:
-                    pack["quiz"] = generate_quiz(context, n_quiz, "exam-level")
-                except Exception as qe:
-                    pack["quiz"] = []
-                    st.warning(f"Quiz skipped: {ai_error(qe)}")
-                pack["source"] = up.name
-                st.session_state.study_pack = pack
-                st.session_state.study_chunks = chunks
-                st.session_state.pop("pack_quiz_result", None)
-                for f in pack["formulas"]:
-                    if f["latex"] not in {m["latex"] for m in st.session_state.my_formulas}:
-                        st.session_state.my_formulas.append({**f, "source": up.name})
-                bar.progress(1.0, text="Done!")
+                pack["quiz"] = generate_quiz(context, n_quiz, "exam-level")
+            except Exception as qe:
+                pack["quiz"] = []
+                st.warning(f"Quiz skipped: {ai_error(qe)}")
+            pack["source"] = source_name
+            st.session_state.study_pack = pack
+            st.session_state.study_chunks = chunks
+            st.session_state.pop("pack_quiz_result", None)
+            for f in pack["formulas"]:
+                if f["latex"] not in {m["latex"] for m in st.session_state.my_formulas}:
+                    st.session_state.my_formulas.append({**f, "source": source_name})
+            bar.progress(1.0, text="Done!")
+        except Exception as e:
+            bar.empty()
+            st.error(ai_error(e))
+
+
+def page_study_pack():
+    st.title("📂 Study Pack from your notes")
+    st.caption("Give MathMate your lecture slides, a PDF (typed or scanned), photos of your notes, or just type / "
+               "paste text. It builds a summary, key concepts, formulas, solved examples, new practice problems, "
+               "a quiz, flashcards and likely exam questions.")
+    source = st.radio("How do you want to add your notes?",
+                      ["📄 Upload PDF / slides", "📷 Photos of notes", "✍️ Type or paste text"],
+                      horizontal=True, key="pack_source")
+    ocr_cache = st.session_state.setdefault("ocr_cache", {})
+    pages, source_name = None, ""
+
+    if source == "📄 Upload PDF / slides":
+        up = st.file_uploader("Upload a file (PDF, PowerPoint .pptx or .txt). Scanned PDFs are OK.",
+                              type=["pdf", "pptx", "txt", "md"])
+        if up is not None:
+            data = up.getvalue()
+            try:
+                pages = extract_pages(up.name, data)
             except Exception as e:
-                bar.empty()
-                st.error(ai_error(e))
+                st.error(f"Couldn't read the file: {e}")
+                pages = None
+            if pages is not None and up.name.lower().endswith(".pdf"):
+                empty = [i for i, (_, t) in enumerate(pages) if len(t.strip()) < 40]
+                fid = f"{up.name}_{zlib.crc32(data)}"
+                if empty:
+                    scanned = len(empty) == len(pages)
+                    if scanned:
+                        st.warning(f"🖨️ This PDF looks **scanned** (pictures of pages, {len(pages)} page(s)). "
+                                   "MathMate can read it with AI, including handwriting and formulas.")
+                    else:
+                        st.info(f"{len(empty)} page(s) have no typed text (pictures or scans). MathMate can read them with AI.")
+                    limit = st.slider("How many of these pages to read (free tier: keep it small)", 1,
+                                      min(20, len(empty)), min(5, len(empty)), key="ocr_limit") if len(empty) > 1 else 1
+                    todo = empty[:limit]
+                    ck = f"{fid}_{todo}"
+                    if ck in ocr_cache:
+                        done = dict(ocr_cache[ck])
+                        pages = [(lab, done.get(lab, t)) for lab, t in pages]
+                        st.success(f"✅ {len(done)} scanned page(s) read with AI.")
+                    elif st.button("🔍 Read the scanned pages with AI", type="primary") and need_ai():
+                        try:
+                            imgs = pdf_page_images(data, todo)
+                            res = ocr_many(imgs, [pages[i][0] for i in todo])
+                            ocr_cache[ck] = res
+                            done = dict(res)
+                            pages = [(lab, done.get(lab, t)) for lab, t in pages]
+                        except Exception as e:
+                            st.error(ai_error(e))
+                    if scanned and ck not in ocr_cache:
+                        pages = None
+            source_name = up.name
+
+    elif source == "📷 Photos of notes":
+        st.caption("Clear, well-lit photos work best: one page per photo, taken from straight above.")
+        photos = st.file_uploader("Upload photos (JPG / PNG)", type=["jpg", "jpeg", "png", "webp"],
+                                  accept_multiple_files=True)
+        cam = None
+        if st.toggle("📸 Use my camera instead", key="use_cam"):
+            cam = st.camera_input("Take a photo of your notes")
+        imgs = [(f.name, f.getvalue()) for f in (photos or [])][:12]
+        if cam is not None:
+            imgs.append(("Camera photo", cam.getvalue()))
+        if imgs:
+            st.image([d for _, d in imgs][:6], width=150, caption=[n for n, _ in imgs][:6])
+            ck = "photos_" + "_".join(str(zlib.crc32(d)) for _, d in imgs)
+            if ck in ocr_cache:
+                pages = ocr_cache[ck]
+            elif st.button(f"🔍 Read {len(imgs)} photo(s) with AI", type="primary") and need_ai():
+                try:
+                    pages = ocr_many([d for _, d in imgs], [f"Photo {i}" for i in range(1, len(imgs) + 1)])
+                    ocr_cache[ck] = pages
+                except Exception as e:
+                    st.error(ai_error(e))
+            source_name = "your photos"
+
+    else:
+        title = st.text_input("Topic / title (optional)", placeholder="e.g. Sampling distributions, Chapter 6")
+        txt = st.text_area("Type or paste your notes, questions or a past paper", height=260,
+                           placeholder="Paste lecture notes, a question set, or type a topic and key points…\n"
+                                       "Math can be typed normally, e.g. mean = sum(x)/n, or in LaTeX like $\\bar{x}$.")
+        if len(txt.strip()) >= 30:
+            pages = [(title.strip() or "Your notes", txt)]
+            source_name = title.strip() or "your typed notes"
+        elif txt.strip():
+            st.caption("Type a little more (at least a couple of sentences).")
+
+    if pages is not None:
+        if sum(len(t) for _, t in pages) < 30:
+            st.error("No readable text found yet. For scanned files or photos, use the AI reading button above.")
+        else:
+            build_pack_controls(pages, source_name)
 
     pack = st.session_state.study_pack
     if not pack:
@@ -1427,7 +1701,7 @@ def page_study_pack():
             show_latex(f["latex"])
     if sec == sections[3]:
         for i, e in enumerate(pack["examples"], 1):
-            with st.expander(f"Example {i}: {e['problem'][:90]}", expanded=i == 1):
+            with st.expander(f"Example {i}: {plain_label(e['problem'])}", expanded=i == 1):
                 st.markdown(e["problem"])
                 for j, s in enumerate(e["steps"], 1):
                     st.markdown(f"**Step {j}.** {s}")
