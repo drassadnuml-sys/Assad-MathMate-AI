@@ -6011,6 +6011,8 @@ def _mt_sanitise(t: str) -> str:
         t = t.replace(a, b)
     t = re.sub(r"\\(le|ge)(?![a-zA-Z])", lambda m: "\\" + m.group(1) + "q", t)
     t = t.replace("%", r"\%").replace(r"\\%", r"\%")
+    t = re.sub(r"\\(bar|hat|tilde|vec|dot|ddot|overline|underline|widehat|widetilde|sqrt|mathbf|mathrm|mathit|mathbb|mathcal)\s*(\\[A-Za-z]+|[A-Za-z0-9])",
+               r"\\\1{\2}", t)
     t = re.sub(r"\\[dt]?binom\{([^{}]*)\}\{([^{}]*)\}", r"\\left(\\genfrac{}{}{0}{0}{\1}{\2}\\right)", t)
     return t.strip()
 
@@ -6056,6 +6058,8 @@ def _mt_render(tex: str, size: float):
 def _mt_plain(text: str, size: float):
     """Fallback: draw text as plain (Unicode) text so something always shows."""
     t = latex_to_text(text)
+    t = t.translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿᵀⁱ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓᵢⱼₖₙ", "0123456789+-=()nTi0123456789+-=()aeoxijkn"))
+    t = re.sub(r"[^\x20-\x7e\u0391-\u03c9]", "", t)
     t = re.sub(r"([\\{}_^$#&%~])", r"\\\1", t)
     return _mt_render(r"\mathrm{" + t.replace(" ", r"\ ") + "}", size)
 
@@ -6241,6 +6245,36 @@ def latex_png(tex: str, size: int = 15) -> bytes | None:
     return r[0] if r else None
 
 
+_CHAR_FIX = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00a0": " ", "\u202f": " ", "\u2009": " ",
+             "\u2007": " ", "\u2008": " ", "\u200a": " ", "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u2060": "",
+             "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2026": "...",
+             "\u2022": "-", "\u2192": "->", "\u2190": "<-", "\u2194": "<->", "\u21d2": "=>", "\u2248": "~", "\u2264": "<=",
+             "\u2265": ">=", "\u2260": "!=", "\u00d7": "x", "\u2713": "OK", "\u2714": "OK", "\u2717": "X"}
+
+
+def font_safe(text: str, font_name: str) -> str:
+    """Replace characters the PDF font cannot draw (they print as solid boxes) with close look-alikes."""
+    import unicodedata
+    from reportlab.pdfbase import pdfmetrics
+    text = str(text or "")
+    try:
+        f = pdfmetrics.getFont(font_name)
+        cmap = getattr(getattr(f, "face", None), "charToGlyph", None)
+    except Exception:
+        cmap = None
+    has = (lambda ch: ord(ch) in cmap) if cmap else (lambda ch: ch.encode("cp1252", "ignore") != b"")
+    out = []
+    for ch in text:
+        if ch in "\n\t" or ord(ch) < 128 or has(ch):
+            out.append(ch)
+            continue
+        rep = _CHAR_FIX.get(ch)
+        if rep is None:
+            rep = "".join(c for c in unicodedata.normalize("NFKD", ch) if ord(c) < 128 or has(c))
+        out.append(rep)
+    return "".join(out)
+
+
 def build_guide_pdf(pack: dict) -> bytes:
     import tempfile, shutil
     from reportlab.lib.pagesizes import A4
@@ -6250,13 +6284,16 @@ def build_guide_pdf(pack: dict) -> bytes:
     from reportlab.lib.enums import TA_CENTER
     from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage,
                                     KeepTogether, PageBreak, HRFlowable)
-    from html import escape as esc
+    from html import escape as _esc
 
     from reportlab.lib.fonts import addMapping
     REG, BOLD, ITAL = _pdf_fonts()
     for bb, ii, nm in ((0, 0, REG), (1, 0, BOLD), (0, 1, ITAL), (1, 1, BOLD)):
         addMapping(REG, bb, ii, nm)
     tmp = tempfile.mkdtemp(prefix="mm_guide_")
+
+    def esc(t):
+        return _esc(font_safe(t, REG))
 
     def tint(hexcol, k=0.1):
         r_, g_, b_ = (int(hexcol[i:i + 2], 16) for i in (1, 3, 5))
@@ -6285,9 +6322,19 @@ def build_guide_pdf(pack: dict) -> bytes:
             fh.write(png)
         return f'<img src="{path}" width="{w:.2f}" height="{h:.2f}" valign="{-d:.2f}"/>'
 
+    _rev = {v: k for k, v in {**_SYMS, **_GREEK}.items() if len(v) == 1 and k not in ("le", "ge", "ne", "to", "dots", "mid", "circ", "land", "lor")}
+    _cmap = getattr(getattr(__import__("reportlab.pdfbase.pdfmetrics", fromlist=["x"]).getFont(REG), "face", None), "charToGlyph", None)
+
+    def _drawable(ch):
+        return ord(ch) < 128 or (ord(ch) in _cmap if _cmap else ch.encode("cp1252", "ignore") != b"")
+
     def M(text, size=10.5):
         """Text with $maths$ -> Paragraph markup with the maths drawn as typeset pictures."""
         text = fix_math(str(text or ""))
+        # Greek letters and maths signs the text font lacks are drawn as maths instead of vanishing
+        parts = re.split(r"(\$\$.+?\$\$|\$.+?\$)", text, flags=re.S)
+        text = "".join(p if p.startswith("$") else "".join(f"$\\{_rev[ch]}$" if ch in _rev and not _drawable(ch) else ch for ch in p)
+                       for p in parts)
         out, pos = [], 0
         for m in _MATH.finditer(text):
             out.append(_plain(text[pos:m.start()]))
@@ -6309,13 +6356,13 @@ def build_guide_pdf(pack: dict) -> bytes:
         canvas.saveState()
         canvas.setFont(REG, 8)
         canvas.setFillColor(colors.HexColor("#64748B"))
-        canvas.drawString(1.7 * cm, 1.0 * cm, "MathMate AI · Complete study guide")
+        canvas.drawString(1.7 * cm, 1.0 * cm, "MathMate AI · Complete study guide (Dr Assad)")
         canvas.drawRightString(A4[0] - 1.7 * cm, 1.0 * cm, f"Page {doc_.page}")
         canvas.restoreState()
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=1.7 * cm, rightMargin=1.7 * cm, topMargin=1.5 * cm,
-                            bottomMargin=1.6 * cm, title=pack.get("title") or "Study guide", author="MathMate AI")
+                            bottomMargin=1.6 * cm, title=pack.get("title") or "Study guide", author="MathMate AI (Dr Assad Rehman)")
 
     def formula(tex, size=13, indent=0.6 * cm):
         r = math_image(tex, size, display=True)
@@ -6380,7 +6427,7 @@ def build_guide_pdf(pack: dict) -> bytes:
 
     story = []
     # ---- cover
-    cover = Table([[[Paragraph("MathMate AI · Complete study guide", S("c1", 11, font=BOLD, textColor=colors.HexColor("#E0E7FF"))),
+    cover = Table([[[Paragraph("MathMate AI · Complete study guide (Dr Assad Rehman)", S("c1", 11, font=BOLD, textColor=colors.HexColor("#E0E7FF"))),
                      Spacer(1, 4),
                      Paragraph(esc(text_with_math(pack.get("title") or "Study guide")), S("c2", 20, font=BOLD, lead=25, textColor=colors.white)),
                      Spacer(1, 4),
@@ -6412,14 +6459,14 @@ def build_guide_pdf(pack: dict) -> bytes:
                (["Formula sheet"] if pack.get("formulas") or notes else []) + (["Solved examples"] if pack.get("examples") else []) + \
                (["More practice"] if pack.get("more_examples") else []) + (["Quiz and answers"] if pack.get("quiz") else [])
     story += [Spacer(1, 8), Paragraph("Inside this guide", S("ih", 11, font=BOLD, textColor=colors.HexColor("#4338CA")))]
-    story += [Paragraph(f"{i}.&nbsp;&nbsp;{esc(c)}", S("ic", 10, leftIndent=14, firstLineIndent=-14)) for i, c in enumerate(contents, 1)]
+    story += [Paragraph(f"{i}.&nbsp;&nbsp;{M(c, 10)}", S("ic", 10, leftIndent=14, firstLineIndent=-14)) for i, c in enumerate(contents, 1)]
 
     # ---- 1 detailed notes
     if notes:
         story += band("Detailed notes", "#4338CA")
         for i, s in enumerate(notes, 1):
             col = NOTE_COLOURS[(i - 1) % len(NOTE_COLOURS)]
-            head = Table([[Paragraph(f"{i}. {esc(text_with_math(s['heading']))}", S("nh", 13, font=BOLD, textColor=colors.HexColor(col)))]],
+            head = Table([[Paragraph(f"{i}. {M(s['heading'], 13)}", S("nh", 13, font=BOLD, textColor=colors.HexColor(col)))]],
                          colWidths=[W])
             head.setStyle(TableStyle([("LINEBEFORE", (0, 0), (0, -1), 4, colors.HexColor(col)),
                                       ("BACKGROUND", (0, 0), (-1, -1), tint(col, 0.09)),
