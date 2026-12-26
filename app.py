@@ -63,6 +63,7 @@ except ImportError:
 
 import concurrent.futures as cf
 import datetime as dt
+import functools
 import html
 import io
 import json
@@ -3131,7 +3132,7 @@ def page_study_pack():
     st.caption(f"From: {pack.get('source', 'your file')} · {pack.get('formulas_added', 0)} new formula(s) were added to the "
                "📐 Cheat Sheet under their subject (marked 📌).")
     sections = ["📝 Summary", "💡 Concepts", "🧭 When to use it", "📐 Formulas", "✍️ Solved examples", "🆕 More practice",
-                "❓ Quiz", "🃏 Flashcards", "🎯 Likely exam questions", "💬 Ask your notes"]
+                "❓ Quiz", "🃏 Flashcards", "🎯 Likely exam questions", "💬 Ask your notes", "📘 Complete guide"]
     # A remembered selector (instead of st.tabs) so the page stays on the chosen section after any click.
     sec = st.radio("Section", sections, horizontal=True, key="pack_section", label_visibility="collapsed")
     st.divider()
@@ -3205,6 +3206,8 @@ def page_study_pack():
                 st.rerun()
         for q in pack["exam_questions"]:
             st.markdown(f"- {q}")
+    if sec == sections[10]:
+        render_complete_guide(pack)
     if sec == sections[9]:
         st.caption("Answers come only from your uploaded file.")
         with st.form("ask_notes"):
@@ -5579,6 +5582,1026 @@ def page_graph():
     else:
         page_graph_3d()
 
+
+
+
+# --------------------------------------------------------------------------- #
+# 📘 Complete guide: everything in one place, with checked answers and a PDF
+# --------------------------------------------------------------------------- #
+# ---- 📝 Detailed notes: easy-language, well-explained notes for every key topic of the pack ----------------------------
+FULL_NOTES_SYSTEM = """[task:full_notes] You are an excellent university maths teacher writing COMPLETE STUDY NOTES for BS Computing
+students who find maths hard. Use the student's NOTES as the main source, and add the standard textbook facts the topic
+needs (definitions, formulas, properties, theorems, conditions) even when the notes skip them.
+For EACH topic in TOPICS write one section. Language: short sentences, everyday words, explain every symbol the first time
+it appears, give the intuition before the rules. Be detailed and informative, never vague. Every formula must be correct.
+Write all maths in LaTeX inside $...$ (display maths may use $$...$$); matrices as \\begin{bmatrix}...\\end{bmatrix}.
+Return JSON:
+{"sections": [{
+  "heading": "topic name",
+  "what_it_is": "2-3 simple sentences: what it is, in plain words",
+  "explanation": "a well-explained paragraph of 5-8 sentences: the idea, why it works, an everyday picture or analogy, and how it links to the other topics",
+  "definitions": [{"term": "a key word", "meaning": "a precise but simple definition"}],
+  "formulas": [{"name": "formula name", "latex": "LaTeX WITHOUT dollar signs", "symbols": "what each symbol means, in one line", "when": "when to use it, one line"}],
+  "properties": ["an important property or rule, with a tiny example in $...$ where it helps"],
+  "theorems": [{"name": "theorem or result name", "statement": "the exact statement, with conditions", "meaning": "what it means in plain words"}],
+  "method": ["step 1 of the standard way to solve a typical question on this topic", "step 2", "..."],
+  "example": {"problem": "a typical exam question with numbers", "steps": ["each step with its working in $...$ and a few words saying why"], "answer": "the final answer"},
+  "mistakes": ["a common mistake and how to avoid it"],
+  "tips": ["an exam tip or memory trick"],
+  "remember": "one line to remember"
+}]}
+Give 2-6 items in every list where the topic allows (use [] for theorems if there are truly none).
+Check every number in the example: it is re-checked by a computer algebra system. Never invent studies or statistics."""
+
+
+def _clean_section(s: dict) -> dict:
+    txt = lambda v: str(v or "").strip()
+    lst = lambda v: [txt(x) for x in (v or []) if txt(x)] if isinstance(v, list) else ([txt(v)] if txt(v) else [])
+    ex = s.get("example") if isinstance(s.get("example"), dict) else {}
+    return {
+        "heading": txt(s.get("heading")) or "Topic",
+        "what_it_is": txt(s.get("what_it_is")),
+        "explanation": txt(s.get("explanation")),
+        "definitions": [{"term": txt(d.get("term")), "meaning": txt(d.get("meaning"))}
+                        for d in (s.get("definitions") or []) if isinstance(d, dict) and txt(d.get("term"))],
+        "formulas": [{"name": txt(f.get("name")), "latex": clean_latex(f.get("latex", "")), "symbols": txt(f.get("symbols")),
+                      "when": txt(f.get("when"))} for f in (s.get("formulas") or []) if isinstance(f, dict) and txt(f.get("latex"))],
+        "properties": lst(s.get("properties")),
+        "theorems": [{"name": txt(t.get("name")), "statement": txt(t.get("statement")), "meaning": txt(t.get("meaning"))}
+                     for t in (s.get("theorems") or []) if isinstance(t, dict) and txt(t.get("statement"))],
+        "method": lst(s.get("method")),
+        "example": {"problem": txt(ex.get("problem")), "steps": [step_text(x) for x in (ex.get("steps") or []) if step_text(x)],
+                    "answer": txt(ex.get("answer"))},
+        "mistakes": lst(s.get("mistakes")),
+        "tips": lst(s.get("tips")),
+        "remember": txt(s.get("remember")),
+    }
+
+
+def note_topics(pack: dict, limit: int = 9) -> list:
+    topics, seen = [], set()
+    concepts = [c["term"] for c in pack.get("concepts", [])]
+    extra = [f["name"] for f in pack.get("formulas", [])] if len(concepts) < 4 else []
+    for t in concepts + extra:
+        k = re.sub(r"[^a-z0-9]+", " ", str(t).lower()).strip()
+        if k and k not in seen and not any(k in s or s in k for s in seen):
+            seen.add(k)
+            topics.append(str(t))
+    return (topics or [pack.get("title") or "This topic"])[:limit]
+
+
+def make_full_notes(pack: dict, chunks: list, progress=None) -> list:
+    topics = note_topics(pack)
+    summary = "\n".join(f"- {s}" for s in pack.get("summary", []))
+    sections = []
+    groups = [topics[i:i + 3] for i in range(0, len(topics), 3)]
+    for gi, group in enumerate(groups):
+        if progress:
+            progress(gi / len(groups), f"Writing notes: {', '.join(group)}")
+        ctx = "\n---\n".join(best_chunks(" ".join(group), chunks, 3))[:7000] if chunks else ""
+        user = (f"LECTURE: {pack.get('title', '')}\nSUMMARY OF THE NOTES:\n{summary}\n\nTOPICS: {json.dumps(group)}\n\n"
+                f"NOTES:\n{ctx or '(no notes text: use standard textbook content)'}")
+        out = llm_json(FULL_NOTES_SYSTEM, user, temperature=0.25, max_tokens=7000)
+        for s in out.get("sections") or []:
+            if isinstance(s, dict):
+                sections.append(_clean_section(s))
+    if progress:
+        progress(1.0, "Notes ready")
+    return sections
+
+
+NOTE_COLOURS = ["#4F46E5", "#0891B2", "#059669", "#D97706", "#DB2777", "#7C3AED", "#2563EB", "#DC2626", "#0F766E"]
+
+
+def render_full_notes(sections: list, ver: dict) -> None:
+    for i, s in enumerate(sections, 1):
+        col = NOTE_COLOURS[(i - 1) % len(NOTE_COLOURS)]
+        st.markdown(f"<div style='border-left:6px solid {col};background:{col}12;border-radius:12px;padding:10px 16px;"
+                    f"margin:14px 0 6px 0;'><div style='font-size:1.15rem;font-weight:800;color:{col};'>{i}. "
+                    f"{html.escape(s['heading'])}</div></div>", unsafe_allow_html=True)
+        if s["what_it_is"]:
+            st.markdown(f"**What it is.** {fix_math(s['what_it_is'])}")
+        if s["explanation"]:
+            st.markdown(fix_math(s["explanation"]))
+        if s["definitions"]:
+            st.markdown("📖 **Definitions**")
+            for d in s["definitions"]:
+                st.markdown(f"- **{fix_math(d['term'])}:** {fix_math(d['meaning'])}")
+        if s["formulas"]:
+            st.markdown("📐 **Formulas**")
+            for f in s["formulas"]:
+                with st.container(border=True):
+                    st.markdown(f"**{fix_math(f['name'])}**")
+                    show_latex(f["latex"])
+                    if f["symbols"]:
+                        st.caption(f"Symbols: {f['symbols']}")
+                    if f["when"]:
+                        st.caption(f"Use it when: {f['when']}")
+        if s["properties"]:
+            st.markdown("🔑 **Properties and rules**")
+            for p in s["properties"]:
+                st.markdown(f"- {fix_math(p)}")
+        for t in s["theorems"]:
+            st.info(f"**🏛️ {fix_math(t['name']) or 'Theorem'}.** {fix_math(t['statement'])}" +
+                    (f"\n\n*In plain words:* {fix_math(t['meaning'])}" if t["meaning"] else ""))
+        if s["method"]:
+            st.markdown("🛠️ **How to solve it, step by step**")
+            st.markdown("\n".join(f"{j}. {fix_math(m)}" for j, m in enumerate(s["method"], 1)))
+        ex = s["example"]
+        if ex["problem"]:
+            with st.container(border=True):
+                st.markdown(f"✏️ **Worked example.** {fix_math(ex['problem'])}")
+                for j, stp in enumerate(ex["steps"], 1):
+                    st.markdown(f"{j}. {fix_math(stp)}")
+                if ex["answer"]:
+                    st.success(f"**Answer:** {fix_math(ex['answer'])}")
+                if ver.get(f"N{i}"):
+                    st.markdown(_badge_html(ver[f"N{i}"]), unsafe_allow_html=True)
+        if s["mistakes"]:
+            st.markdown("⚠️ **Common mistakes**")
+            for m in s["mistakes"]:
+                st.markdown(f"- {fix_math(m)}")
+        if s["tips"]:
+            st.markdown("💡 **Exam tips**")
+            for t in s["tips"]:
+                st.markdown(f"- {fix_math(t)}")
+        if s["remember"]:
+            st.warning(f"📌 **Remember:** {fix_math(s['remember'])}")
+
+
+VERIFY_PACK_SYSTEM = """[task:verify_pack] You turn worked answers into machine checks. For each numbered ITEM, write ONE
+"verify" object (format below) that lets SymPy/SciPy recompute the item's FINAL numerical or symbolic answer, with
+"expected" = the answer the item states. If the item is theory, a proof, a definition, or the check would need an
+operation that is not in the list, use {"operation": "none"}. Never change the expected answer to make it pass.
+For a quiz item, "expected" is the value of the option marked correct.
+Return JSON: {"checks": [{"id": "E1", "verify": {...}}]}
+VERIFY FORMAT: """ + VERIFY_DOC
+
+
+def _status_badge(status: str) -> tuple:
+    return {"verified": ("✅", "Verified by SymPy/SciPy", "#059669"),
+            "mismatch": ("⚠️", "Checker disagrees: review this answer", "#D97706"),
+            "computed": ("🧮", "Computed independently", "#2563EB"),
+            "skipped": ("ℹ️", "Theory or not auto-checkable", "#64748B")}.get(status, ("ℹ️", "Not checked yet", "#64748B"))
+
+
+def verify_pack(pack: dict) -> dict:
+    """Ask the AI for check specs (examples, concept examples, quiz), then recompute everything with SymPy/SciPy."""
+    items = []
+    for i, e in enumerate(pack.get("examples", []), 1):
+        items.append((f"E{i}", f"Problem: {e['problem']}\nStated answer: {e.get('answer', '')}"))
+    for i, c in enumerate(pack.get("concepts", []), 1):
+        if c.get("example"):
+            items.append((f"C{i}", f"Concept example ({c['term']}): {c['example']}"))
+    for i, sec in enumerate(pack.get("full_notes") or [], 1):
+        ex = sec.get("example") or {}
+        if ex.get("problem") and ex.get("answer"):
+            items.append((f"N{i}", f"Problem: {ex['problem']}\nStated answer: {ex['answer']}"))
+    for i, q in enumerate(pack.get("quiz", []), 1):
+        try:
+            right = q["options"][q["answer_index"]]
+        except Exception:
+            continue
+        items.append((f"Q{i}", f"Quiz question: {q['question']}\nOptions: {q['options']}\nMarked correct: {right}"))
+    specs = {}
+    for start in range(0, len(items), 12):  # small batches keep replies complete
+        batch = items[start:start + 12]
+        if not batch:
+            continue
+        user = "\n\n".join(f"ITEM {iid}:\n{txt}" for iid, txt in batch)
+        try:
+            out = llm_json(VERIFY_PACK_SYSTEM, user, temperature=0.0, max_tokens=5000, plain=True)
+            for c in out.get("checks") or []:
+                if isinstance(c, dict) and c.get("id"):
+                    specs[str(c["id"])] = c.get("verify")
+        except Exception:
+            continue
+    for i, q in enumerate(pack.get("more_examples", []), 1):
+        specs[f"P{i}"] = q.get("verify")
+    results = {}
+    for iid, spec in specs.items():
+        status, msg, res = verify(spec if isinstance(spec, dict) else None)
+        results[iid] = {"status": status, "msg": msg, "result": res}
+    return results
+
+
+def _badge_html(res: dict | None) -> str:
+    icon, label, col = _status_badge((res or {}).get("status", "none"))
+    return (f"<span style='display:inline-block;background:{col}1a;color:{col};border:1px solid {col}55;"
+            f"border-radius:999px;padding:1px 10px;font-size:.8rem;font-weight:700;'>{icon} {label}</span>")
+
+
+def _guide_section(n: int, title: str, colour: str) -> None:
+    st.markdown(f"<div style='background:linear-gradient(90deg,{colour},{colour}bb);color:#fff;border-radius:12px;"
+                f"padding:10px 16px;margin:18px 0 8px 0;font-weight:800;font-size:1.1rem;'>{n}. {html.escape(title)}</div>",
+                unsafe_allow_html=True)
+
+
+def render_complete_guide(pack: dict) -> None:
+    st.markdown('<div style="background:linear-gradient(110deg,#1e3a8a,#4f46e5 45%,#0891b2);color:#fff;border-radius:16px;'
+                'padding:16px 20px;margin-bottom:10px;"><div style="font-size:1.3rem;font-weight:800;">📘 Complete study guide</div>'
+                '<div style="opacity:.92;">Full, easy-language notes for every topic (definitions, formulas, properties, '
+                'theorems, methods, worked examples, mistakes and tips), plus the summary, concepts, when to use each method, '
+                'solved examples, practice and quiz. Every computable answer is re-checked by SymPy/SciPy. Download it as one PDF.</div></div>', unsafe_allow_html=True)
+    ver = pack.get("verification") or {}
+    has_notes = bool(pack.get("full_notes"))
+    c1, c2 = st.columns([1.3, 1])
+    build = c1.button("✨ Write detailed notes + verify everything" if not has_notes else "🔁 Rewrite the detailed notes",
+                      type="primary", key="cg_notes", **WIDE)
+    reverify = c2.button("🔍 Verify answers only" if not ver else "🔁 Verify again", key="cg_verify", **WIDE)
+    if build and need_ai():
+        chunks = st.session_state.get("study_chunks", [])
+        bar = st.progress(0.0, "Reading your notes…")
+        try:
+            pack["full_notes"] = make_full_notes(pack, chunks, lambda f, m: bar.progress(min(f, 1.0) * 0.7, m))
+            missing = [c["term"] for c in pack.get("concepts", [])[:3] if c["term"].lower() not in (pack.get("guides") or {})]
+            ctx = "\n---\n".join(chunks[:2])[:5000]
+            for j, t in enumerate(missing):
+                bar.progress(0.7 + 0.15 * j / max(len(missing), 1), f"Writing 'when to use it' for {t}…")
+                pack.setdefault("guides", {})[t.lower()] = make_decision_guide(t, ctx)
+            bar.progress(0.88, "Re-checking every answer with SymPy/SciPy…")
+            pack["verification"] = ver = verify_pack(pack)
+            bar.progress(1.0, "Done")
+        except Exception as e:
+            st.error(ai_error(e))
+        bar.empty()
+    elif reverify and need_ai():
+        with st.spinner("Turning answers into checks and recomputing them with SymPy/SciPy…"):
+            try:
+                pack["verification"] = ver = verify_pack(pack)
+            except Exception as e:
+                st.error(ai_error(e))
+
+    if ver:
+        counts = {k: sum(1 for r in ver.values() if r["status"] == k) for k in ("verified", "computed", "mismatch", "skipped")}
+        cols = st.columns(4)
+        for col, (k, lbl) in zip(cols, [("verified", "Verified"), ("computed", "Computed"), ("mismatch", "Need review"),
+                                        ("skipped", "Theory / not checkable")]):
+            icon, _, colr = _status_badge(k)
+            col.markdown(f"<div style='border-radius:14px;padding:10px 14px;background:{colr}14;border:1px solid {colr}44;'>"
+                         f"<div style='font-size:1.6rem;font-weight:800;color:{colr};'>{icon} {counts[k]}</div>"
+                         f"<div style='font-size:.85rem;color:{colr};font-weight:600;'>{lbl}</div></div>", unsafe_allow_html=True)
+        if counts["mismatch"]:
+            st.warning("⚠️ The checker disagrees with some answers. They are marked below: trust the checker's value.")
+    else:
+        st.caption("Press **Verify everything** to re-check solved examples, concept examples, practice and quiz answers.")
+
+    # 0 detailed notes
+    notes = pack.get("full_notes") or []
+    _guide_section(1, "Detailed notes", "#4338CA")
+    if notes:
+        render_full_notes(notes, ver)
+    else:
+        st.info("Press **✨ Write detailed notes + verify everything** to turn your notes into full, easy-to-read notes: "
+                "definitions, formulas with every symbol explained, properties, theorems, step-by-step methods, a worked "
+                "example, common mistakes and exam tips for each topic.")
+    # 1 summary
+    _guide_section(2, "Quick summary", "#7C3AED")
+    for i, p in enumerate(pack.get("summary", []), 1):
+        st.markdown(f"**{i}.** {fix_math(p)}")
+    # 2 concepts
+    _guide_section(3, "Key concepts", "#DB2777")
+    for i, c in enumerate(pack.get("concepts", []), 1):
+        st.markdown(f"**{i}. {fix_math(c['term'])}** — {fix_math(c['explanation'])}")
+        if c.get("example"):
+            st.markdown(f"&nbsp;&nbsp;&nbsp;✏️ *Example:* {fix_math(c['example'])}  " +
+                        (_badge_html(ver.get(f"C{i}")) if ver else ""), unsafe_allow_html=True)
+    # 3 when to use it
+    _guide_section(4, "When to use it", "#0F766E")
+    guides = list((pack.get("guides") or {}).values())
+    if not guides:
+        st.caption("No decision guides yet. The ✨ button above writes them, or use the 🧭 When to use it tab.")
+    for g in guides:
+        g = normalise_guide(g)
+        with st.expander(f"🧭 {g['topic']}", expanded=False):
+            render_decision_guide(g)
+    # 4 formulas
+    _guide_section(5, "Formulas", "#059669")
+    for f in pack.get("formulas", []):
+        st.markdown(f"**{fix_math(f['name'])}**" + (f" — {fix_math(f['meaning'])}" if f.get("meaning") else ""))
+        show_latex(f["latex"])
+    # 5 solved examples
+    _guide_section(6, "Solved examples", "#2563EB")
+    for i, e in enumerate(pack.get("examples", []), 1):
+        with st.container(border=True):
+            st.markdown(f"**Example {i}.** {fix_math(e['problem'])}" + ("  *(written by MathMate)*" if e.get("from") == "made" else ""))
+            for j, stp in enumerate(e.get("steps", []), 1):
+                d = norm_step(stp)
+                st.markdown(f"**Step {j}{': ' + fix_math(d['title']) if d['title'] else ''}** " + fix_math(d["why"]))
+                for w in d["work"]:
+                    _work_line(w)
+            if e.get("answer"):
+                st.success(f"**Answer:** {fix_math(e['answer'])}")
+            if ver.get(f"E{i}"):
+                r = ver[f"E{i}"]
+                st.markdown(_badge_html(r), unsafe_allow_html=True)
+                if r["status"] in ("mismatch", "computed") and r["result"]:
+                    show_latex(r["result"])
+    # 6 more practice
+    _guide_section(7, "More practice", "#D97706")
+    more = pack.get("more_examples", [])
+    if not more:
+        st.caption("No extra practice yet: use the 🆕 More practice tab.")
+    for i, q in enumerate(more, 1):
+        with st.container(border=True):
+            st.markdown(f"**Practice {i}** ({q.get('level', '')}). {fix_math(q['problem'])}")
+            with st.expander("Show solution"):
+                for j, stp in enumerate(q.get("steps", []), 1):
+                    st.markdown(f"{j}. {fix_math(step_text(stp))}")
+                st.success(f"**Answer:** {fix_math(q.get('answer', ''))}")
+            if ver.get(f"P{i}"):
+                st.markdown(_badge_html(ver[f"P{i}"]), unsafe_allow_html=True)
+    # 7 quiz
+    _guide_section(8, "Quiz with answers", "#DC2626")
+    quiz = pack.get("quiz", [])
+    if not quiz:
+        st.caption("No quiz in this pack.")
+    for i, q in enumerate(quiz, 1):
+        st.markdown(f"**Q{i}.** {fix_math(q['question'])}")
+        for j, o in enumerate(q["options"]):
+            mark = " ✅" if j == q.get("answer_index") else ""
+            st.markdown(f"&nbsp;&nbsp;&nbsp;{'ABCD'[j]}. {fix_math(o)}{mark}", unsafe_allow_html=True)
+        if q.get("explanation"):
+            st.caption(f"Why: {q['explanation']}")
+        if ver.get(f"Q{i}"):
+            st.markdown(_badge_html(ver[f"Q{i}"]), unsafe_allow_html=True)
+
+    st.divider()
+    try:
+        pdf = build_guide_pdf(pack)
+        st.download_button("📕 Download complete guide (PDF)", pdf,
+                           f"{re.sub(r'[^A-Za-z0-9]+', '_', pack.get('title') or 'study_guide')[:50]}_complete_guide.pdf",
+                           "application/pdf", type="primary", key="cg_pdf", **WIDE)
+    except Exception as e:
+        st.error(f"The PDF could not be made: {e}")
+
+
+# ---- LaTeX for print: formulas as pictures (matplotlib mathtext), inline maths as Unicode text --------------------------
+_GREEK = {"alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε", "zeta": "ζ", "eta": "η",
+          "theta": "θ", "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ", "tau": "τ",
+          "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω", "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ",
+          "Lambda": "Λ", "Sigma": "Σ", "Phi": "Φ", "Omega": "Ω", "Pi": "Π"}
+_SYMS = {"times": "×", "cdot": "·", "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥", "neq": "≠", "ne": "≠", "approx": "≈",
+         "pm": "±", "infty": "∞", "to": "→", "rightarrow": "→", "Rightarrow": "⇒", "leftarrow": "←", "sum": "Σ", "prod": "Π",
+         "int": "∫", "partial": "∂", "nabla": "∇", "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆", "cup": "∪",
+         "cap": "∩", "emptyset": "∅", "forall": "∀", "exists": "∃", "sim": "~", "propto": "∝", "ldots": "…", "cdots": "⋯",
+         "dots": "…", "mid": "|", "circ": "°", "neg": "¬", "land": "∧", "lor": "∨", "equiv": "≡", "perp": "⊥", "angle": "∠"}
+_SUP = str.maketrans("0123456789+-=()nTi", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿᵀⁱ")
+_SUB = str.maketrans("0123456789+-=()aeoxijkn", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓᵢⱼₖₙ")
+
+
+def latex_to_text(s: str) -> str:
+    """A readable plain-text version of a LaTeX expression (for PDF text)."""
+    t = str(s or "").strip().strip("$")
+    def matrix(m):
+        rows = [r.strip() for r in m.group(2).split("\\\\") if r.strip()]
+        return "[" + "; ".join("  ".join(c.strip() for c in r.split("&")) for r in rows) + "]"
+    t = re.sub(r"\\begin\{(b|p|v)?matrix\}(.*?)\\end\{(b|p|v)?matrix\}", lambda m: matrix(m), t, flags=re.S)
+    t = re.sub(r"\\begin\{array\}\{[^}]*\}(.*?)\\end\{array\}", lambda m: "[" + "; ".join(
+        "  ".join(c.strip() for c in r.split("&")) for r in m.group(1).split("\\\\") if r.strip()) + "]", t, flags=re.S)
+    t = re.sub(r"\\(text|mathrm|mathbf|mathit|operatorname|textbf|boldsymbol)\{([^{}]*)\}", r"\2", t)
+    t = re.sub(r"\\(left|right|big|Big|bigg|Bigg)\b\.?", "", t)
+    for _ in range(4):
+        t = re.sub(r"\\d?frac\{([^{}]*)\}\{([^{}]*)\}", lambda m: (m.group(1) if re.fullmatch(r"[\w.]+", m.group(1)) else f"({m.group(1)})")
+                   + "/" + (m.group(2) if re.fullmatch(r"[\w.]+", m.group(2)) else f"({m.group(2)})"), t)
+        t = re.sub(r"\\sqrt\{([^{}]*)\}", lambda m: "√" + (m.group(1) if len(m.group(1)) == 1 else f"({m.group(1)})"), t)
+        t = re.sub(r"\\binom\{([^{}]*)\}\{([^{}]*)\}", r"C(\1, \2)", t)
+        t = re.sub(r"\\(bar|overline)\{([^{}]*)\}", lambda m: m.group(2) + "\u0304", t)
+        t = re.sub(r"\\hat\{([^{}]*)\}", lambda m: m.group(1) + "\u0302", t)
+        t = re.sub(r"\\(vec|mathbf)\{([^{}]*)\}", r"\2", t)
+    t = re.sub(r"\^\{([^{}]*)\}", lambda m: m.group(1).translate(_SUP) if all(ch in "0123456789+-=()nTi" for ch in m.group(1)) else "^(" + m.group(1) + ")", t)
+    t = re.sub(r"\^([0-9nTi])", lambda m: m.group(1).translate(_SUP), t)
+    t = re.sub(r"_\{([^{}]*)\}", lambda m: m.group(1).translate(_SUB) if all(ch in "0123456789+-=()aeoxijkn" for ch in m.group(1)) else "_" + m.group(1), t)
+    t = re.sub(r"_([0-9ijkn])", lambda m: m.group(1).translate(_SUB), t)
+    t = re.sub(r"\\([A-Za-z]+)", lambda m: _GREEK.get(m.group(1)) or _SYMS.get(m.group(1)) or
+               (m.group(1) if m.group(1) in ("sin", "cos", "tan", "log", "ln", "exp", "det", "max", "min", "lim", "rank", "dim") else ""), t)
+    t = t.replace("\\,", " ").replace("\\;", " ").replace("\\!", "").replace("\\ ", " ").replace("\\{", "{").replace("\\}", "}")
+    t = t.replace("&", " ").replace("\\\\", "; ").replace("{", "").replace("}", "")
+    t = re.sub(r"\[\s*\[", "[", re.sub(r"\]\s*\]", "]", t))
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def text_with_math(s: str) -> str:
+    """Markdown-ish text with $...$ maths -> plain readable text for the PDF."""
+    s = str(s or "")
+    s = re.sub(r"\$\$(.+?)\$\$", lambda m: latex_to_text(m.group(1)), s, flags=re.S)
+    s = re.sub(r"\$(.+?)\$", lambda m: latex_to_text(m.group(1)), s, flags=re.S)
+    s = re.sub(r"\\\((.+?)\\\)", lambda m: latex_to_text(m.group(1)), s, flags=re.S)
+    return s.replace("**", "").replace("__", "")
+
+
+# ---- Print-quality maths: LaTeX -> picture (matplotlib mathtext, Computer Modern), with matrices, aligned lines and cases
+_MT_DPI = 220
+
+
+def _mt_sanitise(t: str) -> str:
+    t = str(t or "").strip().strip("$").strip()
+    t = re.sub(r"\\(dfrac|tfrac)", r"\\frac", t)
+    t = re.sub(r"\\(displaystyle|textstyle|limits|nolimits|nonumber|notag)\b", "", t)
+    t = re.sub(r"\\tag\{[^{}]*\}", "", t)
+    t = re.sub(r"\\boxed\{((?:[^{}]|\{[^{}]*\})*)\}", r"\1", t)
+    t = re.sub(r"\\(text|textrm|textnormal|mbox)\{([^{}]*)\}", lambda m: r"\mathrm{" + m.group(2).replace(" ", r"\ ") + "}", t)
+    t = re.sub(r"\\textbf\{([^{}]*)\}", lambda m: r"\mathbf{" + m.group(1).replace(" ", r"\ ") + "}", t)
+    t = re.sub(r"\\textit\{([^{}]*)\}", lambda m: r"\mathit{" + m.group(1).replace(" ", r"\ ") + "}", t)
+    t = re.sub(r"\\operatorname\*?\{([^{}]*)\}", r"\\mathrm{\1}", t)
+    t = re.sub(r"\\(bigl|bigr|Bigl|Bigr|biggl|biggr|big|Big|bigg|Bigg)\b", "", t)
+    for a, b in ((r"\lvert", "|"), (r"\rvert", "|"), (r"\lVert", r"\Vert"), (r"\rVert", r"\Vert"), (r"\implies", r"\Rightarrow"),
+                 (r"\iff", r"\Leftrightarrow"), (r"\le ", r"\leq "), (r"\ge ", r"\geq "), (r"\dots", r"\ldots"),
+                 (r"\mid", "|"), (r"\vert", "|"), (r"\land", r"\wedge"), (r"\lor", r"\vee"), (r"\lnot", r"\neg")):
+        t = t.replace(a, b)
+    t = re.sub(r"\\(le|ge)(?![a-zA-Z])", lambda m: "\\" + m.group(1) + "q", t)
+    t = t.replace("%", r"\%").replace(r"\\%", r"\%")
+    t = re.sub(r"\\[dt]?binom\{([^{}]*)\}\{([^{}]*)\}", r"\\left(\\genfrac{}{}{0}{0}{\1}{\2}\\right)", t)
+    return t.strip()
+
+
+def _display_fracs(t: str) -> str:
+    """\\frac -> \\dfrac (full-size) except inside sub/superscripts."""
+    out, i, stack, script_next = [], 0, [], False
+    while i < len(t):
+        ch = t[i]
+        if t.startswith(r"\frac", i) and not any(stack):
+            out.append(r"\dfrac"); i += 5; continue
+        if ch in "^_":
+            script_next = True; out.append(ch); i += 1; continue
+        if ch == "{":
+            stack.append(script_next or (bool(stack) and stack[-1]))
+        elif ch == "}" and stack:
+            stack.pop()
+        script_next = False if ch not in " " else script_next
+        out.append(ch); i += 1
+    return "".join(out)
+
+
+def _mt_render(tex: str, size: float):
+    """One line of mathtext -> (PIL 'L' alpha image, depth px) or None."""
+    import matplotlib
+    from matplotlib.mathtext import MathTextParser
+    from matplotlib.font_manager import FontProperties
+    from PIL import Image as PILImage
+    tex = tex.strip()
+    if not tex:
+        return None
+    try:
+        with matplotlib.rc_context({"mathtext.fontset": "cm"}):
+            r = MathTextParser("agg").parse(f"${tex}$", dpi=_MT_DPI, prop=FontProperties(size=size))
+        arr = np.asarray(r.image)
+        if arr.size == 0:
+            return None
+        return PILImage.fromarray(arr.astype("uint8"), "L"), int(round(r.depth))
+    except Exception:
+        return None
+
+
+def _mt_plain(text: str, size: float):
+    """Fallback: draw text as plain (Unicode) text so something always shows."""
+    t = latex_to_text(text)
+    t = re.sub(r"([\\{}_^$#&%~])", r"\\\1", t)
+    return _mt_render(r"\mathrm{" + t.replace(" ", r"\ ") + "}", size)
+
+
+def _hcat(parts):
+    from PIL import Image as PILImage
+    parts = [p for p in parts if p]
+    if not parts:
+        return None
+    above = max(im.size[1] - d for im, d in parts)
+    below = max(d for im, d in parts)
+    W = sum(im.size[0] for im, _ in parts)
+    out = PILImage.new("L", (max(W, 1), max(above + below, 1)), 0)
+    x = 0
+    for im, d in parts:
+        out.paste(im, (x, above - (im.size[1] - d)))
+        x += im.size[0]
+    return out, below
+
+
+def _space(px):
+    from PIL import Image as PILImage
+    return PILImage.new("L", (max(int(px), 1), 1), 0), 0
+
+
+def _axis(size):  # height of the maths axis above the baseline, in px
+    return int(round(size * _MT_DPI / 72 * 0.25))
+
+
+def _split_cells(body):
+    rows = [r for r in re.split(r"\\\\(?:\[[^\]]*\])?", body) if r.strip() and not re.fullmatch(r"\s*\\hline\s*", r)]
+    return [[c.replace(r"\hline", "").strip() for c in r.split("&")] for r in rows]
+
+
+def _grid(rows, size, align="c", colsep=1.0):
+    """A grid of rendered cells (list of rows of tex strings) -> (image, depth) centred on the maths axis."""
+    from PIL import Image as PILImage
+    em = size * _MT_DPI / 72
+    cells = [[_mt_line(c, size) or _space(1) for c in r] for r in rows]
+    ncol = max(len(r) for r in cells)
+    for r in cells:
+        r += [_space(1)] * (ncol - len(r))
+    cw = [max(r[j][0].size[0] for r in cells) for j in range(ncol)]
+    ra = [max(im.size[1] - d for im, d in r) for r in cells]
+    rb = [max(d for im, d in r) for r in cells]
+    gap_c, gap_r = int(em * colsep), int(em * 0.35)
+    W = sum(cw) + gap_c * (ncol - 1)
+    H = sum(ra) + sum(rb) + gap_r * (len(cells) - 1)
+    out = PILImage.new("L", (max(W, 1), max(H, 1)), 0)
+    y = 0
+    for i, r in enumerate(cells):
+        x = 0
+        for j, (im, d) in enumerate(r):
+            a = align[j] if j < len(align) else align[-1]
+            dx = 0 if a == "l" else (cw[j] - im.size[0] if a == "r" else (cw[j] - im.size[0]) // 2)
+            out.paste(im, (x + dx, y + ra[i] - (im.size[1] - d)))
+            x += cw[j] + gap_c
+        y += ra[i] + rb[i] + gap_r
+    return out, H // 2 - _axis(size)
+
+
+def _bracket(img_d, kind, size):
+    """Draw brackets of the given kind ('b', 'p', 'v', 'V', 'B', '{', '') around a grid image."""
+    from PIL import Image as PILImage, ImageDraw
+    img, d = img_d
+    if not kind:
+        return img_d
+    em = size * _MT_DPI / 72
+    lw = max(2, int(em * 0.06))
+    pad_y, bw = int(em * 0.18), int(em * 0.35)
+    gap = int(em * 0.2)
+    H = img.size[1] + 2 * pad_y
+    W = img.size[0] + 2 * (bw + gap) if kind != "{" else img.size[0] + bw + gap
+    sc = 3  # draw large then shrink, for smooth curves
+    big = PILImage.new("L", (W * sc, H * sc), 0)
+    dr = ImageDraw.Draw(big)
+    def side(x0, flip):
+        xs = lambda x: (W * sc - x) if flip else x
+        if kind == "b":
+            dr.line([(xs(x0 + bw * sc), lw * sc / 2), (xs(x0 + lw * sc / 2), lw * sc / 2), (xs(x0 + lw * sc / 2), H * sc - lw * sc / 2),
+                     (xs(x0 + bw * sc), H * sc - lw * sc / 2)], fill=255, width=lw * sc, joint="curve")
+        elif kind in ("v", "V"):
+            for k in ((0,) if kind == "v" else (0, int(em * 0.15))):
+                xx = xs(x0 + bw * sc // 2 + k * sc)
+                dr.line([(xx, 0), (xx, H * sc)], fill=255, width=lw * sc)
+        elif kind == "p":
+            box_ = [x0 + lw * sc, 0, x0 + bw * sc * 2.2, H * sc]
+            if flip:
+                box_ = [W * sc - box_[2], 0, W * sc - box_[0], H * sc]
+            dr.arc(box_, 100 if not flip else -80, 260 if not flip else 80, fill=255, width=lw * sc)
+        elif kind in ("B", "{"):
+            h, m = H * sc, H * sc / 2
+            x1, x2 = x0 + bw * sc * 0.9, x0 + bw * sc * 0.45
+            pts = [(x1, 0), (x2, h * 0.08), (x2, m - h * 0.06), (x0 + lw * sc, m), (x2, m + h * 0.06), (x2, h * 0.92), (x1, h)]
+            if flip:
+                pts = [(W * sc - x, y) for x, y in pts]
+            dr.line(pts, fill=255, width=lw * sc, joint="curve")
+    side(0, False)
+    if kind != "{":
+        side(0, True)
+    big = big.resize((W, H), PILImage.LANCZOS)
+    big.paste(PILImage.fromarray(np.maximum(np.asarray(big.crop((bw + gap, pad_y, bw + gap + img.size[0], pad_y + img.size[1]))),
+                                            np.asarray(img))), (bw + gap, pad_y))
+    return big, d + pad_y
+
+
+_ENV = re.compile(r"(?:\\left\s*([\[\(\|\.]|\\\{|\\lbrace|\\Vert|\\\|)\s*)?\\begin\{(bmatrix|pmatrix|vmatrix|Vmatrix|Bmatrix|matrix|smallmatrix|array|cases|aligned|align\*?|gathered|split|eqnarray\*?)\}(\{[^{}]*\})?(.*?)\\end\{\2\}(?:\s*\\right\s*([\]\)\|\.]|\\\}|\\rbrace|\\Vert|\\\|))?", re.S)
+
+
+def _mt_line(tex: str, size: float, display: bool = False):
+    """Render one LaTeX expression (may contain environments) -> (image, depth)."""
+    tex = _mt_sanitise(tex)
+    if display:
+        tex = _display_fracs(tex)
+    if not tex:
+        return None
+    parts, pos = [], 0
+    for m in _ENV.finditer(tex):
+        before = tex[pos:m.start()]
+        if before.strip():
+            parts += [_mt_simple(before, size), _space(size * _MT_DPI / 72 * 0.15)]
+        lb, env, spec, body = m.group(1), m.group(2), m.group(3) or "", m.group(4)
+        rows = _split_cells(body)
+        if env in ("cases",):
+            g = _grid(rows, size, "ll", 1.2)
+            parts.append(_bracket(g, "{", size))
+        elif env.startswith(("aligned", "align", "split", "eqnarray")):
+            parts.append(_grid([["".join(r[:1])] + ["".join(r[1:])] if len(r) > 1 else r for r in rows], size, "rl", 0.15))
+        elif env == "gathered":
+            parts.append(_grid([[" ".join(r)] for r in rows], size, "c"))
+        else:
+            kind = {"bmatrix": "b", "pmatrix": "p", "vmatrix": "v", "Vmatrix": "V", "Bmatrix": "B"}.get(env, "")
+            if lb:
+                kind = {"[": "b", "(": "p", "|": "v", "\\{": "B", "\\lbrace": "B", "\\Vert": "V", "\\|": "V", ".": ""}.get(lb, kind)
+            al = "".join(ch for ch in spec if ch in "lcr") or "c"
+            parts.append(_bracket(_grid(rows, size, al, 0.9), kind, size))
+        parts.append(_space(size * _MT_DPI / 72 * 0.15))
+        pos = m.end()
+    rest = tex[pos:]
+    if not parts:
+        if re.search(r"\\\\", rest):  # several lines without an environment
+            return _grid([[r.replace("&", " ")] for r in re.split(r"\\\\", rest) if r.strip()], size, "l")
+        return _mt_simple(rest.replace("&", " "), size)
+    if rest.strip():
+        parts.append(_mt_simple(rest, size))
+    return _hcat(parts)
+
+
+def _mt_simple(tex: str, size: float):
+    tex = tex.replace("&", " ").strip()
+    if not tex:
+        return None
+    tex = re.sub(r"\\(left|right)\s*\.", "", tex)
+    if tex.count(r"\left") != tex.count(r"\right"):
+        tex = re.sub(r"\\(left|right)\b", "", tex)
+    return _mt_render(tex, size) or _mt_render(re.sub(r"\\(left|right)\b", "", tex), size) or _mt_plain(tex, size)
+
+
+@functools.lru_cache(maxsize=1024)
+def math_image(tex: str, size: float = 11, colour: str = "#0F172A", display: bool = False):
+    """LaTeX -> (PNG bytes, width pt, height pt, depth pt) in Computer Modern; None if nothing could be drawn."""
+    from PIL import Image as PILImage
+    try:
+        r = _mt_line(tex, size, display)
+    except Exception:
+        r = None
+    if not r:
+        return None
+    alpha, depth = r
+    pad = 2
+    a = PILImage.new("L", (alpha.size[0] + 2 * pad, alpha.size[1] + 2 * pad), 0)
+    a.paste(alpha, (pad, pad))
+    rgba = PILImage.new("RGBA", a.size, colour)
+    rgba.putalpha(a)
+    buf = io.BytesIO()
+    rgba.save(buf, "PNG")
+    k = 72 / _MT_DPI
+    return buf.getvalue(), a.size[0] * k, a.size[1] * k, (depth + pad) * k
+
+
+def latex_png(tex: str, size: int = 15) -> bytes | None:
+    r = math_image(tex, size, display=True)
+    return r[0] if r else None
+
+
+def build_guide_pdf(pack: dict) -> bytes:
+    import tempfile, shutil
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.units import cm
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage,
+                                    KeepTogether, PageBreak, HRFlowable)
+    from html import escape as esc
+
+    from reportlab.lib.fonts import addMapping
+    REG, BOLD, ITAL = _pdf_fonts()
+    for bb, ii, nm in ((0, 0, REG), (1, 0, BOLD), (0, 1, ITAL), (1, 1, BOLD)):
+        addMapping(REG, bb, ii, nm)
+    tmp = tempfile.mkdtemp(prefix="mm_guide_")
+
+    def tint(hexcol, k=0.1):
+        r_, g_, b_ = (int(hexcol[i:i + 2], 16) for i in (1, 3, 5))
+        return colors.Color(1 - k + k * r_ / 255, 1 - k + k * g_ / 255, 1 - k + k * b_ / 255)
+    W = A4[0] - 3.4 * cm
+    counter = [0]
+
+    def S(name, size=10.5, font=None, lead=None, **kw):
+        return ParagraphStyle(name, fontName=font or REG, fontSize=size, leading=lead or size * 1.42, autoLeading="max", **kw)
+    body, small = S("b"), S("s", 9, lead=12)
+
+    _MATH = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
+
+    def img_tag(tex, size, maxw=None):
+        r = math_image(tex, size)
+        if not r:
+            return esc(latex_to_text(tex))
+        png, w, h, d = r
+        maxw = maxw or W - 1.2 * cm
+        if w > maxw:
+            k = maxw / w
+            w, h, d = w * k, h * k, d * k
+        counter[0] += 1
+        path = os.path.join(tmp, f"m{counter[0]}.png")
+        with open(path, "wb") as fh:
+            fh.write(png)
+        return f'<img src="{path}" width="{w:.2f}" height="{h:.2f}" valign="{-d:.2f}"/>'
+
+    def M(text, size=10.5):
+        """Text with $maths$ -> Paragraph markup with the maths drawn as typeset pictures."""
+        text = fix_math(str(text or ""))
+        out, pos = [], 0
+        for m in _MATH.finditer(text):
+            out.append(_plain(text[pos:m.start()]))
+            tex = next(g for g in m.groups() if g is not None)
+            out.append(img_tag(tex, size * 1.12))
+            pos = m.end()
+        out.append(_plain(text[pos:]))
+        return "".join(out)
+
+    def _plain(t):
+        t = esc(t)
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        return re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", t)
+
+    def P(text, style=body):
+        return Paragraph(M(text, style.fontSize), style)
+
+    def footer(canvas, doc_):
+        canvas.saveState()
+        canvas.setFont(REG, 8)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(1.7 * cm, 1.0 * cm, "MathMate AI · Complete study guide")
+        canvas.drawRightString(A4[0] - 1.7 * cm, 1.0 * cm, f"Page {doc_.page}")
+        canvas.restoreState()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=1.7 * cm, rightMargin=1.7 * cm, topMargin=1.5 * cm,
+                            bottomMargin=1.6 * cm, title=pack.get("title") or "Study guide", author="MathMate AI")
+
+    def formula(tex, size=13, indent=0.6 * cm):
+        r = math_image(tex, size, display=True)
+        if r:
+            png, w, h, _ = r
+            if w > W - indent - 6:
+                h, w = h * (W - indent - 6) / w, W - indent - 6
+            t = Table([[RLImage(io.BytesIO(png), width=w, height=h)]], colWidths=[W - indent])
+            t.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), indent), ("TOPPADDING", (0, 0), (-1, -1), 3),
+                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 3), ("ALIGN", (0, 0), (-1, -1), "LEFT")]))
+            return t
+        return Paragraph(esc(latex_to_text(tex)), S("fx", 11, font=BOLD, leftIndent=indent))
+
+    sec_no = [0]
+
+    def band(title, colour):
+        sec_no[0] += 1
+        t = Table([[Paragraph(f"{sec_no[0]}.&nbsp;&nbsp;{esc(title)}", S("bh", 13.5, font=BOLD, textColor=colors.white))]],
+                  colWidths=[W])
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(colour)),
+                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 10)]))
+        return [Spacer(1, 10), t, Spacer(1, 6)]
+
+    frame_h = A4[1] - 3.1 * cm
+
+    def box(flows, fill="#F8FAFC", edge="#CBD5E1"):
+        """A tinted box; long content is left unboxed (between coloured rules) so it can break across pages."""
+        t = Table([[flows]], colWidths=[W])
+        try:
+            _, h_ = t.wrap(W, frame_h)
+        except Exception:
+            h_ = frame_h
+        if h_ > frame_h * 0.6:
+            return [HRFlowable(width="100%", thickness=2, color=colors.HexColor(edge), spaceBefore=2, spaceAfter=4)] + \
+                   list(flows) + [HRFlowable(width="100%", thickness=0.6, color=colors.HexColor(edge), spaceBefore=4, spaceAfter=2)]
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(fill)),
+                               ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor(edge)),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 9), ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+        return [KeepTogether([t])]
+
+    def label(txt, colour):
+        return Paragraph(f"<font name='{BOLD}' color='{colour}'>{esc(txt)}</font>", S("lb", 10.5, spaceBefore=5, spaceAfter=1, keepWithNext=1))
+
+    def bullets(items, size=10, colour=None):
+        style = S("bl", size, leftIndent=12, bulletIndent=2, spaceAfter=1.5)
+        return [Paragraph(M(x, size), style, bulletText="•") for x in items]
+
+    ver = pack.get("verification") or {}
+
+    def badge(iid):
+        r = ver.get(iid)
+        if not r:
+            return None
+        _, lbl, col = _status_badge(r["status"])
+        icon = {"verified": "OK", "mismatch": "!", "computed": "=", "skipped": "i"}.get(r["status"], "•")
+        txt = f"<font color='{col}' name='{BOLD}'>[{icon}] {esc(lbl)}</font>"
+        if r["status"] in ("mismatch", "computed") and r.get("result"):
+            txt += f"<font color='{col}'>: checker's value = </font>" + img_tag(r["result"], 10)
+        return Paragraph(txt, S("bg", 9, lead=12, spaceBefore=3))
+
+    story = []
+    # ---- cover
+    cover = Table([[[Paragraph("MathMate AI · Complete study guide", S("c1", 11, font=BOLD, textColor=colors.HexColor("#E0E7FF"))),
+                     Spacer(1, 4),
+                     Paragraph(esc(text_with_math(pack.get("title") or "Study guide")), S("c2", 20, font=BOLD, lead=25, textColor=colors.white)),
+                     Spacer(1, 4),
+                     Paragraph(f"Made {dt.date.today().strftime('%d %B %Y')} · detailed notes, formulas, solved examples, "
+                               f"practice and quiz", S("c3", 9.5, textColor=colors.HexColor("#E0E7FF")))]]], colWidths=[W])
+    cover.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#4338CA")),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 14), ("TOPPADDING", (0, 0), (-1, -1), 14),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 16)]))
+    story += [cover, Spacer(1, 8)]
+    if ver:
+        cells = []
+        for k in ("verified", "computed", "mismatch", "skipped"):
+            n = sum(1 for r in ver.values() if r["status"] == k)
+            _, lbl, col = _status_badge(k)
+            cells.append(Paragraph(f"<font name='{BOLD}' size='15' color='{col}'>{n}</font><br/><font size='8' color='{col}'>{esc(lbl)}</font>",
+                                   S("vc" + k, 9, lead=16, alignment=TA_CENTER)))
+        vt = Table([cells], colWidths=[W / 4] * 4)
+        vt.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+                                ("INNERGRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+                                ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        story += [Paragraph("Answer check (SymPy / SciPy)", S("vh", 10, font=BOLD)), Spacer(1, 3), vt]
+    else:
+        story.append(Paragraph("Answers in this guide have not been re-checked yet (press “Verify” in the app).", small))
+
+    notes = pack.get("full_notes") or []
+    # ---- contents
+    contents = (["Detailed notes: " + ", ".join(s["heading"] for s in notes)] if notes else []) + \
+               ["Quick summary", "Key concepts"] + (["When to use it"] if pack.get("guides") else []) + \
+               (["Formula sheet"] if pack.get("formulas") or notes else []) + (["Solved examples"] if pack.get("examples") else []) + \
+               (["More practice"] if pack.get("more_examples") else []) + (["Quiz and answers"] if pack.get("quiz") else [])
+    story += [Spacer(1, 8), Paragraph("Inside this guide", S("ih", 11, font=BOLD, textColor=colors.HexColor("#4338CA")))]
+    story += [Paragraph(f"{i}.&nbsp;&nbsp;{esc(c)}", S("ic", 10, leftIndent=14, firstLineIndent=-14)) for i, c in enumerate(contents, 1)]
+
+    # ---- 1 detailed notes
+    if notes:
+        story += band("Detailed notes", "#4338CA")
+        for i, s in enumerate(notes, 1):
+            col = NOTE_COLOURS[(i - 1) % len(NOTE_COLOURS)]
+            head = Table([[Paragraph(f"{i}. {esc(text_with_math(s['heading']))}", S("nh", 13, font=BOLD, textColor=colors.HexColor(col)))]],
+                         colWidths=[W])
+            head.setStyle(TableStyle([("LINEBEFORE", (0, 0), (0, -1), 4, colors.HexColor(col)),
+                                      ("BACKGROUND", (0, 0), (-1, -1), tint(col, 0.09)),
+                                      ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 5),
+                                      ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+            part = [Spacer(1, 8), head, Spacer(1, 4)]
+            if s["what_it_is"]:
+                part.append(Paragraph(f"<font name='{BOLD}'>What it is.</font> " + M(s["what_it_is"]), body))
+            if s["explanation"]:
+                part += [Spacer(1, 3), P(s["explanation"])]
+            story.append(KeepTogether(part))
+            if s["definitions"]:
+                story.append(label("Definitions", "#1D4ED8"))
+                rows = [[Paragraph(M(d["term"], 10).join(["<b>", "</b>"]), S("dt", 10)), P(d["meaning"], S("dm", 10))]
+                        for d in s["definitions"]]
+                t = Table(rows, colWidths=[4.2 * cm, W - 4.2 * cm])
+                t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EFF6FF")),
+                                       ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#BFDBFE")),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+                story.append(t)
+            if s["formulas"]:
+                story.append(label("Formulas", "#047857"))
+                for f in s["formulas"]:
+                    part = [Paragraph(f"<b>{M(f['name'], 10.5)}</b>", body), formula(f["latex"], 14)]
+                    if f["symbols"]:
+                        part.append(Paragraph(f"<font color='#475569'><i>Symbols:</i> {M(f['symbols'], 9.5)}</font>", S("fs", 9.5)))
+                    if f["when"]:
+                        part.append(Paragraph(f"<font color='#475569'><i>Use it when:</i> {M(f['when'], 9.5)}</font>", S("fw", 9.5)))
+                    story += box(part, "#ECFDF5", "#6EE7B7") + [Spacer(1, 4)]
+            if s["properties"]:
+                story += [label("Properties and rules", "#7C3AED")] + bullets(s["properties"])
+            for t_ in s["theorems"]:
+                part = [Paragraph(f"<font name='{BOLD}' color='#B45309'>Theorem: {M(t_['name'] or 'Result', 10.5)}</font>", body),
+                        P(t_["statement"])]
+                if t_["meaning"]:
+                    part.append(Paragraph(f"<i>In plain words:</i> {M(t_['meaning'], 10)}", S("tm", 10, textColor=colors.HexColor("#78350F"))))
+                story += [Spacer(1, 4)] + box(part, "#FFFBEB", "#FCD34D")
+            if s["method"]:
+                story.append(label("How to solve it, step by step", "#0891B2"))
+                story += [Paragraph(M(m, 10), S("mt", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
+                          for j, m in enumerate(s["method"], 1)]
+            ex = s["example"]
+            if ex["problem"]:
+                part = [Paragraph(f"<font name='{BOLD}' color='#1D4ED8'>Worked example.</font> " + M(ex["problem"]), body)]
+                part += [Paragraph(M(x, 10), S("ws", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
+                         for j, x in enumerate(ex["steps"], 1)]
+                if ex["answer"]:
+                    part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(ex["answer"]), body))
+                b = badge(f"N{i}")
+                if b:
+                    part.append(b)
+                story += [Spacer(1, 5)] + box(part, "#EFF6FF", "#93C5FD")
+            if s["mistakes"]:
+                story += [label("Common mistakes", "#DC2626")] + bullets(s["mistakes"])
+            if s["tips"]:
+                story += [label("Exam tips", "#059669")] + bullets(s["tips"])
+            if s["remember"]:
+                story += [Spacer(1, 4)] + box([Paragraph("<b>Remember:</b> " + M(s["remember"]), body)], "#FEF9C3", "#FDE047")
+
+    # ---- quick summary + concepts
+    story += band("Quick summary", "#7C3AED")
+    story += [Paragraph(M(p), S("sm", leftIndent=16, bulletIndent=0), bulletText=f"{i}.") for i, p in enumerate(pack.get("summary", []), 1)]
+    story += band("Key concepts", "#DB2777")
+    for i, c in enumerate(pack.get("concepts", []), 1):
+        part = [Paragraph(f"<font name='{BOLD}'>{i}. {M(c['term'])}</font>", body), P(c.get("explanation", ""))]
+        if c.get("example"):
+            part.append(Paragraph(f"<i>Example:</i> {M(c['example'], 10)}", S("ce", 10, textColor=colors.HexColor("#065F46"))))
+        b = badge(f"C{i}")
+        if b:
+            part.append(b)
+        story += box(part, "#FDF2F8", "#F9A8D4") + [Spacer(1, 5)]
+
+    # ---- when to use it
+    guides, seen = [], set()
+    for g in (pack.get("guides") or {}).values():
+        g = normalise_guide(g)
+        if g["topic"].lower() not in seen:
+            seen.add(g["topic"].lower())
+            guides.append(g)
+    if guides:
+        story += band("When to use it", "#0F766E")
+        for g in guides:
+            part = [Paragraph(f"<font name='{BOLD}' size='12'>{esc(g['topic'])}</font>", body), P(g["summary"])]
+            for title, items, col in (("When we use it", g["when_used"], "#0891B2"), ("Advantages", g["advantages"], "#059669"),
+                                      ("Disadvantages", g["disadvantages"], "#DC2626")):
+                if items:
+                    part += [label(title, col)] + bullets(items)
+            if g["use_when"]:
+                part.append(label("Use it when…", "#059669"))
+                for u in g["use_when"]:
+                    part.append(Paragraph(M(u["condition"], 10) + (f"<br/><font color='#065F46'>Example: {M(u['example'], 10)}</font>"
+                                                                    if u["example"] else ""), S("gu", 10, leftIndent=12, bulletIndent=2), bulletText="•"))
+            if g["avoid_when"]:
+                part.append(label("Don't use it when…", "#D97706"))
+                for a in g["avoid_when"]:
+                    extra = (f" ({M(a['why'], 10)})" if a["why"] else "") + (f" → <b>{M(a['alternative'], 10)}</b>" if a["alternative"] else "")
+                    part.append(Paragraph(M(a["situation"], 10) + extra + (f"<br/><font color='#92400E'>Example: {M(a['example'], 10)}</font>"
+                                                                           if a["example"] else ""), S("ga", 10, leftIndent=12, bulletIndent=2), bulletText="•"))
+            ck = g["checklist"]
+            part.append(Paragraph(f"<font name='{BOLD}' color='#059669'>Use if:</font> {M(ck['use_if'], 10)}<br/>"
+                                  f"<font name='{BOLD}' color='#DC2626'>Avoid if:</font> {M(ck['avoid_if'], 10)}<br/>"
+                                  f"<font name='{BOLD}' color='#2563EB'>Try instead:</font> {M(ck['try_instead'], 10)}", S("gc", 10, spaceBefore=4)))
+            story += box(part, "#F0FDFA", "#5EEAD4") + [Spacer(1, 6)]
+
+    # ---- formula sheet (pack formulas + any from the notes not already there)
+    fl, seen_f = [], set()
+    for f in list(pack.get("formulas", [])) + [f for s in notes for f in s["formulas"]]:
+        key = re.sub(r"\s+", "", f.get("latex", ""))
+        if key and key not in seen_f:
+            seen_f.add(key)
+            fl.append(f)
+    if fl:
+        story += band("Formula sheet", "#059669")
+        rows = [[Paragraph(f"<b>{M(f['name'], 10)}</b><br/><font size='8.5' color='#475569'>{M(f.get('meaning') or f.get('symbols') or '', 8.5)}</font>",
+                           S("fn", 10)), formula(f["latex"], 13, 0)] for f in fl]
+        ft = Table(rows, colWidths=[5.4 * cm, W - 5.4 * cm])
+        ft.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, colors.HexColor("#F0FDF4")]),
+                                ("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#CBD5E1")),
+                                ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        story.append(ft)
+
+    # ---- solved examples
+    if pack.get("examples"):
+        story += band("Solved examples", "#2563EB")
+        for i, e in enumerate(pack["examples"], 1):
+            part = [Paragraph(f"<font name='{BOLD}' color='#1D4ED8'>Example {i}.</font> " + M(e["problem"]), body)]
+            for k, lbl in (("given", "Given"), ("find", "To find"), ("concept", "Concept")):
+                if e.get(k):
+                    part.append(Paragraph(f"<b>{lbl}:</b> " + M(e[k], 10), S("g" + k, 10)))
+            for j, stp in enumerate(e.get("steps", []), 1):
+                d = norm_step(stp)
+                part.append(Paragraph(f"<font name='{BOLD}'>Step {j}" + (f": {M(d['title'], 10)}" if d["title"] else "") +
+                                      "</font> " + M(d["why"], 10), S("st", 10, spaceBefore=3)))
+                for w in d["work"]:
+                    part.append(formula(w, 12.5))
+            if e.get("answer"):
+                part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(e["answer"]), body))
+            b = badge(f"E{i}")
+            if b:
+                part.append(b)
+            story += box(part, "#EFF6FF", "#93C5FD") + [Spacer(1, 6)]
+
+    # ---- more practice
+    if pack.get("more_examples"):
+        story += band("More practice", "#D97706")
+        for i, q in enumerate(pack["more_examples"], 1):
+            part = [Paragraph(f"<font name='{BOLD}' color='#B45309'>Practice {i}</font> ({esc(str(q.get('level', '')))}). " + M(q["problem"]), body)]
+            part += [Paragraph(M(step_text(stp), 10), S("ps", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
+                     for j, stp in enumerate(q.get("steps", []), 1)]
+            part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(q.get("answer", "")), body))
+            b = badge(f"P{i}")
+            if b:
+                part.append(b)
+            story += box(part, "#FFFBEB", "#FCD34D") + [Spacer(1, 6)]
+
+    # ---- quiz + answers
+    if pack.get("quiz"):
+        story += band("Quiz", "#DC2626")
+        for i, q in enumerate(pack["quiz"], 1):
+            part = [Paragraph(f"<font name='{BOLD}'>Q{i}.</font> " + M(q["question"]), body)]
+            part += [Paragraph(f"{'ABCD'[j]}.&nbsp;&nbsp;" + M(o, 10), S("qo", 10, leftIndent=14)) for j, o in enumerate(q["options"][:4])]
+            story.append(KeepTogether(part + [Spacer(1, 5)]))
+        story += [PageBreak(), Paragraph("Quiz answers", S("qa", 13, font=BOLD, textColor=colors.HexColor("#DC2626"))), Spacer(1, 4)]
+        for i, q in enumerate(pack["quiz"], 1):
+            try:
+                right = f"{'ABCD'[q['answer_index']]}. " + M(q["options"][q["answer_index"]], 10)
+            except Exception:
+                right = "—"
+            line = f"<font name='{BOLD}'>Q{i}:</font> {right}"
+            if q.get("explanation"):
+                line += f"<br/><font size='9' color='#475569'>{M(q['explanation'], 9)}</font>"
+            story.append(Paragraph(line, S("qk", 10, leftIndent=10)))
+            b = badge(f"Q{i}")
+            if b:
+                story.append(b)
+            story.append(Spacer(1, 4))
+    try:
+        doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return buf.getvalue()
 
 
 # --------------------------------------------------------------------------- #
