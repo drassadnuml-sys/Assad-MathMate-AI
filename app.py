@@ -299,13 +299,13 @@ MATH_RULE = ("\nFORMATTING RULE: in every text field, put ALL math inside dollar
              "Fields named math, latex or final_latex hold LaTeX WITHOUT dollar signs.")
 
 
-def llm_json(system: str, user: str, temperature: float = 0.3, max_tokens: int = 6000) -> dict:
+def llm_json(system: str, user: str, temperature: float = 0.3, max_tokens: int = 6000, plain: bool = False) -> dict:
     key = st.session_state.get("groq_key", "")
     if not key:
         raise RuntimeError("Add your Groq API key in the sidebar to use AI features.")
     client = Groq(api_key=key, max_retries=4)
     messages = [
-        {"role": "system", "content": system + "\n" + lang_rule() + MATH_RULE + "\nReturn ONLY valid JSON."},
+        {"role": "system", "content": system + "\n" + ("" if plain else lang_rule() + MATH_RULE) + "\nReturn ONLY valid JSON."},
         {"role": "user", "content": user},
     ]
     kwargs = dict(model=st.session_state.model, messages=messages, temperature=temperature, max_tokens=max_tokens)
@@ -315,7 +315,8 @@ def llm_json(system: str, user: str, temperature: float = 0.3, max_tokens: int =
         if "response_format" not in str(e).lower() and "json" not in str(e).lower():
             raise
         resp = client.chat.completions.create(**kwargs)
-    return fix_math_all(_parse_json(resp.choices[0].message.content))
+    out = _parse_json(resp.choices[0].message.content)
+    return out if plain else fix_math_all(out)
 
 
 def ai_error(e: Exception) -> str:
@@ -1834,7 +1835,8 @@ Linear Algebra, Discrete Mathematics, Probability and Statistics. Read the lectu
 and return JSON:
 {"title": "short lecture title",
  "summary": ["5-8 short bullet points"],
- "concepts": [{"term": "...", "explanation": "1-3 simple sentences"}],
+ "concepts": [{"term": "...", "explanation": "2-3 simple sentences: what it is, and why or when it is used (math in $...$)",
+               "example": "ONE short worked example in 1-3 lines, with real numbers (math in $...$)"}],
  "formulas": [{"name": "...", "latex": "LaTeX without $ signs", "meaning": "when/how to use it",
                "subject": "one of: Calculus, Linear Algebra, Discrete Math, Probability, Statistics, Numerical Methods, Other"}],
  "examples": [WORKED_JSON plus "source": "notes" or "made"],
@@ -1843,6 +1845,9 @@ Rules: base everything on the material; include every formula that appears, writ
 correct LaTeX. EXAMPLES: if the material contains worked examples or exercises, solve 1-3 of them in FULL
 detail and set "source": "notes". If it has NO examples or questions, CREATE 2-3 typical university exam examples
 on its main topics and formulas (easy to harder) and set "source": "made". Always return at least 2 examples.
+CONCEPTS: give 4-8 key concepts; explain each in plain words a first-year student understands, and give EVERY
+concept its own small example with numbers (e.g. for "Null space": "For $A=\\begin{pmatrix}1&2\\\\2&4\\end{pmatrix}$,
+$x=(-2,1)$ gives $Ax=0$, so $(-2,1)$ is in Nul$(A)$"). Keep examples short; full solutions go in "examples".
 EXAM QUESTIONS: give 3-5; if the material has none, write the questions an examiner would most likely set on it.
 Never invent facts outside the subject of the material.""".replace(
     "WORKED_JSON", WORKED_JSON) + WORKED_RULE
@@ -1859,7 +1864,8 @@ def merge_pack(parts: list) -> dict:
         for c in p.get("concepts", []):
             if isinstance(c, dict) and c.get("term") and c["term"].lower() not in seen_c:
                 seen_c.add(c["term"].lower())
-                pack["concepts"].append({"term": str(c["term"]), "explanation": str(c.get("explanation", ""))})
+                pack["concepts"].append({"term": str(c["term"]), "explanation": str(c.get("explanation", "")),
+                                         "example": str(c.get("example", "") or "")})
         for f in p.get("formulas", []):
             if isinstance(f, dict) and f.get("latex"):
                 k = re.sub(r"\s+", "", clean_latex(f["latex"]))
@@ -1881,9 +1887,275 @@ def merge_pack(parts: list) -> dict:
     return pack
 
 
+CARD_COLOURS = [  # (accent, soft background) — readable in light and dark mode
+    ("#7C3AED", "rgba(124,58,237,0.10)"), ("#0891B2", "rgba(8,145,178,0.10)"), ("#DB2777", "rgba(219,39,119,0.10)"),
+    ("#059669", "rgba(5,150,105,0.10)"), ("#D97706", "rgba(217,119,6,0.11)"), ("#2563EB", "rgba(37,99,235,0.10)"),
+]
+SUMMARY_ICONS = ["🎯", "💡", "🔑", "📌", "🧠", "⚡", "🌟", "✅"]
+
+
+def _band(text: str, colour: str, icon: str = "") -> str:
+    """A coloured heading band (plain text only, so it is HTML-escaped)."""
+    import html as _html
+    return (f'<div style="background:linear-gradient(90deg,{colour},{colour}cc);color:#fff;border-radius:12px;'
+            f'padding:8px 14px;font-weight:700;font-size:1.02rem;margin:4px 0 6px 0;">{icon} {_html.escape(text)}</div>')
+
+
+def render_summary_cards(points: list) -> None:
+    """Summary as numbered colourful cards (maths still renders, because the text goes through st.markdown)."""
+    if not points:
+        st.info("No summary for this material.")
+        return
+    st.markdown('<div style="background:linear-gradient(110deg,#6D28D9,#2563EB 55%,#0891B2);color:#fff;'
+                'border-radius:16px;padding:14px 18px;margin-bottom:10px;"><div style="font-size:1.25rem;'
+                f'font-weight:800;">📝 Summary · {len(points)} key points</div><div style="opacity:.9;">'
+                'The whole lecture at a glance. Read these first, then open Concepts.</div></div>',
+                unsafe_allow_html=True)
+    cols = st.columns(2)
+    for i, p in enumerate(points):
+        colour, soft = CARD_COLOURS[i % len(CARD_COLOURS)]
+        with cols[i % 2]:
+            with st.container(border=True):
+                st.markdown(f'<div style="height:6px;border-radius:6px;background:{colour};margin:-4px 0 8px 0;"></div>'
+                            f'<span style="display:inline-block;background:{colour};color:#fff;border-radius:999px;'
+                            f'padding:2px 12px;font-weight:700;font-size:.85rem;">{SUMMARY_ICONS[i % len(SUMMARY_ICONS)]}'
+                            f' Point {i + 1}</span>', unsafe_allow_html=True)
+                st.markdown(fix_math(p))
+
+
+def render_concept_cards(concepts: list) -> None:
+    """Each concept: a coloured title band, a short explanation, and a highlighted example."""
+    if not concepts:
+        st.info("No key concepts found in this material.")
+        return
+    st.markdown('<div style="background:linear-gradient(110deg,#DB2777,#7C3AED 60%,#2563EB);color:#fff;'
+                'border-radius:16px;padding:14px 18px;margin-bottom:10px;"><div style="font-size:1.25rem;'
+                f'font-weight:800;">💡 Key concepts · {len(concepts)}</div><div style="opacity:.9;">'
+                'Each idea explained simply, with a short example.</div></div>', unsafe_allow_html=True)
+    for i, c in enumerate(concepts):
+        colour, soft = CARD_COLOURS[i % len(CARD_COLOURS)]
+        with st.container(border=True):
+            term = str(c.get("term", ""))
+            if "$" in term or "\\" in term:  # maths in the title: let Streamlit render it
+                st.markdown(f"#### {i + 1}. {fix_math(term)}")
+            else:
+                st.markdown(_band(f"{i + 1}. {term}", colour, "💡"), unsafe_allow_html=True)
+            if c.get("explanation"):
+                st.markdown(f"**📖 What it means:** {fix_math(c['explanation'])}")
+            if c.get("example"):
+                st.success(f"**✏️ Example:** {fix_math(c['example'])}")
+            else:
+                st.caption("Tip: build the study pack again to get a short example for this concept.")
+
+
+DECISION_SYSTEM = """[task:decision_guide] You are a friendly maths and statistics teacher helping first-year BS Computing
+students decide WHEN to use a method and when NOT to. Base it on real-world trade-offs, not textbook fluff.
+LANGUAGE: very simple English. Short sentences (under 20 words). Everyday words. If you must use a technical word,
+explain it in brackets the first time, e.g. "outliers (values far away from the rest)". Talk to the student ("you").
+If lecture NOTES are given, stay consistent with them and use their notation; add general knowledge where needed.
+EXAMPLES ARE THE MOST IMPORTANT PART: every situation must have its own tiny example with real numbers or a real case
+a student meets (marks, heights, prices, images, matrices, survey data...).
+Return JSON exactly like this (math in $...$, each list 3-4 items):
+{"topic": "the topic name, cleaned up",
+ "assumption": "if the topic is ambiguous, one simple sentence saying which meaning you assumed; else empty string",
+ "summary": "1-2 simple sentences: what it is and what problem it solves",
+ "when_used": ["a field or everyday task where it is normally used, with a short real case"],
+ "advantages": ["a benefit in simple words (accuracy, speed, simplicity, stability, easy to explain...)"],
+ "disadvantages": ["a weakness in simple words (cost, assumptions, edge cases, needs lots of data...)"],
+ "use_when": [{"condition": "a clear situation that makes it the right choice", "example": "1-2 lines: a tiny case with numbers showing it works"}],
+ "avoid_when": [{"situation": "a situation where it is wrong, risky or overkill", "why": "what goes wrong, in one simple sentence",
+                 "alternative": "the better method", "example": "1-2 lines: a tiny case with numbers showing the problem and the better choice"}],
+ "good_example": {"title": "short title", "story": "a worked example of 3-5 short lines with numbers where the method WORKS well, ending with the answer"},
+ "bad_example": {"title": "short title", "story": "a worked example of 3-5 short lines with numbers where using it is a MISTAKE: show what goes wrong and what to do instead"},
+ "checklist": {"use_if": "one simple line", "avoid_if": "one simple line", "try_instead": "one simple line naming the alternatives"}}
+Be specific: real method names and real conditions (e.g. "fewer than 30 values", "the matrix is very large").
+Never invent statistics, studies or sources."""
+
+
+def make_decision_guide(topic: str, notes_context: str = "") -> dict:
+    user = f"TOPIC: {topic}"
+    if notes_context.strip():
+        user += f"\n\nNOTES (for context):\n{notes_context[:6000]}"
+    g = llm_json(DECISION_SYSTEM, user, temperature=0.3, max_tokens=4500)
+    return normalise_guide(g, topic)
+
+
+def normalise_guide(g: dict, topic: str = "") -> dict:
+    """Accept the new format and the older one (plain strings), so earlier guides still show."""
+    txt = lambda v: str(v or "").strip()
+    as_list = lambda v: [txt(x) for x in v if txt(x)] if isinstance(v, list) else ([txt(v)] if txt(v) else [])
+    use = []
+    for u in g.get("use_when") or []:
+        if isinstance(u, dict) and txt(u.get("condition")):
+            use.append({"condition": txt(u["condition"]), "example": txt(u.get("example"))})
+        elif isinstance(u, str) and u.strip():
+            use.append({"condition": u.strip(), "example": ""})
+    avoid = []
+    for a in g.get("avoid_when") or []:
+        if isinstance(a, dict) and txt(a.get("situation")):
+            avoid.append({"situation": txt(a["situation"]), "why": txt(a.get("why")),
+                          "alternative": txt(a.get("alternative")), "example": txt(a.get("example"))})
+        elif isinstance(a, str) and a.strip():
+            avoid.append({"situation": a.strip(), "why": "", "alternative": "", "example": ""})
+    def story(v, fallback_title):
+        if isinstance(v, dict) and txt(v.get("story")):
+            return {"title": txt(v.get("title")) or fallback_title, "story": txt(v["story"])}
+        if isinstance(v, str) and v.strip():
+            return {"title": fallback_title, "story": v.strip()}
+        return None
+    ck = g.get("checklist") if isinstance(g.get("checklist"), dict) else {}
+    return {"topic": txt(g.get("topic")) or topic, "assumption": txt(g.get("assumption")),
+            "summary": txt(g.get("summary")), "when_used": as_list(g.get("when_used")),
+            "advantages": as_list(g.get("advantages")), "disadvantages": as_list(g.get("disadvantages")),
+            "use_when": use, "avoid_when": avoid,
+            "good_example": story(g.get("good_example") or g.get("example"), "When it works"),
+            "bad_example": story(g.get("bad_example"), "When it goes wrong"),
+            "checklist": {k: txt(ck.get(k)) for k in ("use_if", "avoid_if", "try_instead")}}
+
+
+def decision_markdown(g: dict) -> str:
+    g = normalise_guide(g)
+    out = [f"# Decision guide: {g['topic']}", ""]
+    if g["assumption"]:
+        out += [f"*Assumption: {g['assumption']}*", ""]
+    out += ["## 1. Quick summary", g["summary"], "", "## 2. When we use it"] + [f"- {x}" for x in g["when_used"]]
+    out += ["", "## 3. Advantages"] + [f"- {x}" for x in g["advantages"]]
+    out += ["", "## 4. Disadvantages & trade-offs"] + [f"- {x}" for x in g["disadvantages"]]
+    out += ["", "## 5. Use it when"]
+    for u in g["use_when"]:
+        out.append(f"- {u['condition']}" + (f"\n    - *Example:* {u['example']}" if u["example"] else ""))
+    out += ["", "## 6. Don't use it when (and better alternatives)"]
+    for a in g["avoid_when"]:
+        line = f"- {a['situation']}"
+        if a["why"]:
+            line += f" ({a['why']})"
+        if a["alternative"]:
+            line += f" → **{a['alternative']}**"
+        out.append(line + (f"\n    - *Example:* {a['example']}" if a["example"] else ""))
+    for key, head in (("good_example", "✅ Worked example: when it works"), ("bad_example", "❌ Worked example: when it goes wrong")):
+        if g[key]:
+            out += ["", f"## {head}: {g[key]['title']}", g[key]["story"]]
+    ck = g["checklist"]
+    out += ["", "## 7. Decision checklist", f"- **Use if:** {ck['use_if']}", f"- **Avoid if:** {ck['avoid_if']}",
+            f"- **Try instead:** {ck['try_instead']}"]
+    return "\n".join(out)
+
+
+def _section_title(n: int, text: str, colour: str) -> None:
+    st.markdown(f'<div style="display:flex;align-items:center;gap:10px;margin:14px 0 6px 0;">'
+                f'<span style="background:{colour};color:#fff;border-radius:999px;width:30px;height:30px;display:inline-flex;'
+                f'align-items:center;justify-content:center;font-weight:800;">{n}</span>'
+                f'<span style="font-weight:800;font-size:1.12rem;color:{colour};">{text}</span></div>',
+                unsafe_allow_html=True)
+
+
+def _story_lines(text: str) -> str:
+    lines = [l.strip() for l in re.split(r"\n+|(?<=[.!?])\s+(?=\d+\.|Step|So|Then|But)", text) if l.strip()]
+    return "  \n".join(fix_math(l) for l in lines)
+
+
+def render_decision_guide(g: dict) -> None:
+    import html as _html
+    g = normalise_guide(g)
+    st.markdown('<div style="background:linear-gradient(110deg,#0F766E,#0891B2 45%,#7C3AED);color:#fff;border-radius:16px;'
+                'padding:16px 20px;margin:6px 0 10px 0;"><div style="opacity:.9;font-weight:700;letter-spacing:.08em;'
+                f'font-size:.8rem;">🧭 DECISION GUIDE</div><div style="font-size:1.4rem;font-weight:800;">'
+                f'{_html.escape(g["topic"])}</div></div>', unsafe_allow_html=True)
+    if g["assumption"]:
+        st.caption(f"ℹ️ Assumption: {fix_math(g['assumption'])}")
+    _section_title(1, "Quick summary", "#7C3AED")
+    st.info(fix_math(g["summary"]) or "—")
+    _section_title(2, "When we use it", "#0891B2")
+    for x in g["when_used"]:
+        st.markdown(f"🔹 {fix_math(x)}")
+    c1, c2 = st.columns(2)
+    with c1:
+        _section_title(3, "Advantages", "#059669")
+        st.success("\n".join(f"- ✅ {fix_math(x)}" for x in g["advantages"]) or "—")
+    with c2:
+        _section_title(4, "Disadvantages & trade-offs", "#DC2626")
+        st.error("\n".join(f"- ⚠️ {fix_math(x)}" for x in g["disadvantages"]) or "—")
+
+    _section_title(5, "Use it when…", "#059669")
+    for u in g["use_when"]:
+        with st.container(border=True):
+            st.markdown(f"👍 **{fix_math(u['condition'])}**")
+            if u["example"]:
+                st.success(f"✏️ **Example:** {fix_math(u['example'])}")
+
+    _section_title(6, "Don't use it when… (and what to use instead)", "#D97706")
+    for a in g["avoid_when"]:
+        with st.container(border=True):
+            st.markdown(f"🚫 **{fix_math(a['situation'])}**")
+            if a["why"]:
+                st.markdown(f"❓ *Why not:* {fix_math(a['why'])}")
+            if a["alternative"]:
+                st.markdown(f"➡️ **Use instead:** {fix_math(a['alternative'])}")
+            if a["example"]:
+                st.warning(f"✏️ **Example:** {fix_math(a['example'])}")
+
+    if g["good_example"] or g["bad_example"]:
+        _section_title("★", "Worked examples", "#2563EB")
+        e1, e2 = st.columns(2)
+        if g["good_example"]:
+            with e1:
+                st.success(f"**✅ When it works: {fix_math(g['good_example']['title'])}**  \n"
+                           + _story_lines(g["good_example"]["story"]))
+        if g["bad_example"]:
+            with e2:
+                st.error(f"**❌ When it goes wrong: {fix_math(g['bad_example']['title'])}**  \n"
+                         + _story_lines(g["bad_example"]["story"]))
+
+    _section_title(7, "Decision checklist", "#2563EB")
+    ck = g["checklist"]
+    st.success(f"**✅ Use if:** {fix_math(ck['use_if'])}")
+    st.error(f"**⛔ Avoid if:** {fix_math(ck['avoid_if'])}")
+    st.info(f"**🔁 Try instead:** {fix_math(ck['try_instead'])}")
+
+
+def render_decision_tab(pack: dict) -> None:
+    st.markdown('<div style="background:linear-gradient(110deg,#0F766E,#0891B2 50%,#7C3AED);color:#fff;border-radius:16px;'
+                'padding:14px 18px;margin-bottom:10px;"><div style="font-size:1.25rem;font-weight:800;">🧭 When to use it</div>'
+                '<div style="opacity:.92;">Pick a topic and get a decision guide: when to use it, pros and cons, when NOT '
+                'to use it, and what to use instead.</div></div>', unsafe_allow_html=True)
+    terms = [c["term"] for c in pack.get("concepts", [])]
+    c1, c2 = st.columns([1, 1])
+    pick = c1.selectbox("A concept from your notes", ["— choose —"] + terms, key="dg_pick") if terms else "— choose —"
+    typed = c2.text_input("…or type any topic", placeholder="e.g. SVD in linear algebra", key="dg_typed")
+    topic = typed.strip() or (pick if pick != "— choose —" else "")
+    guides = pack.setdefault("guides", {})
+    if st.button("🧭 Make decision guide", type="primary", disabled=not topic, key="dg_go") and need_ai():
+        ctx = "\n---\n".join(best_chunks(topic, st.session_state.get("study_chunks", [])))[:6000] \
+            if st.session_state.get("study_chunks") else ""
+        with st.spinner(f"Weighing up {topic}…"):
+            try:
+                guides[topic.lower()] = make_decision_guide(topic, ctx)
+                st.session_state.dg_last = topic.lower()
+            except Exception as e:
+                st.error(ai_error(e))
+    key = topic.lower() if topic.lower() in guides else st.session_state.get("dg_last", "")
+    g = guides.get(key)
+    if not g:
+        st.caption("Tip: works for any topic, e.g. “t-test vs z-test”, “Newton's method”, “Gram-Schmidt”, “SVD”.")
+        return
+    render_decision_guide(g)
+    voice_player([("Summary", speakable(g["summary"])),
+                  ("Use if", speakable(g["checklist"]["use_if"])),
+                  ("Avoid if", speakable(g["checklist"]["avoid_if"])),
+                  ("Try instead", speakable(g["checklist"]["try_instead"]))], "dg_voice", "Listen to the checklist")
+    st.download_button("⬇️ Download this guide (Markdown)", decision_markdown(g).encode("utf-8"),
+                       f"decision_guide_{re.sub(r'[^A-Za-z0-9]+', '_', g['topic'])[:40]}.md", key="dg_dl")
+    if len(guides) > 1:
+        st.caption("Guides made this session: " + ", ".join(v["topic"] for v in guides.values()))
+
+
 def pack_markdown(pack: dict) -> str:
     out = [f"# {pack.get('title') or 'Study Pack'}", "", "## Summary"] + [f"- {s}" for s in pack["summary"]]
-    out += ["", "## Key concepts"] + [f"- **{c['term']}**: {c['explanation']}" for c in pack["concepts"]]
+    out += ["", "## Key concepts"]
+    for c in pack["concepts"]:
+        out.append(f"- **{c['term']}**: {c['explanation']}")
+        if c.get("example"):
+            out.append(f"    - *Example:* {c['example']}")
     out += ["", "## Formulas"] + [f"- **{f['name']}**: $${f['latex']}$$ — {f['meaning']}" for f in pack["formulas"]]
     out += ["", "## Solved examples"]
     for i, e in enumerate(pack["examples"], 1):
@@ -1894,6 +2166,8 @@ def pack_markdown(pack: dict) -> str:
         for i, q in enumerate(pack["more_examples"], 1):
             out += [f"### Practice {i} ({q['level']})", q["problem"], ""] + [f"{j}. {step_text(s)}" for j, s in enumerate(q["steps"], 1)]
             out += [f"**Answer:** {q['answer']}", ""]
+    for g in (pack.get("guides") or {}).values():
+        out += ["", decision_markdown(g).replace("# Decision guide", "## Decision guide", 1)]
     out += ["## Likely exam questions"] + [f"- {q}" for q in pack["exam_questions"]]
     return "\n".join(out)
 
@@ -1963,6 +2237,7 @@ PAGE_STYLE = {  # gradient, background symbols
     "stats": ("linear-gradient(120deg,#0d9488 0%,#0891b2 55%,#2563eb 100%)", "x̄ s r"),
     "exam": ("linear-gradient(120deg,#dc2626 0%,#e11d48 55%,#db2777 100%)", "✓ ✗ ⏱"),
     "planner": ("linear-gradient(120deg,#7c3aed 0%,#6366f1 55%,#0ea5e9 100%)", "📅 ⏰"),
+    "assess": ("linear-gradient(120deg,#1e3a8a 0%,#4f46e5 50%,#0891b2 100%)", "Q1 Q2 ✓"),
 }
 
 
@@ -2071,7 +2346,7 @@ def input_picker(target: str, what: str, key: str, prompt: str) -> None:
 # Sidebar
 # --------------------------------------------------------------------------- #
 PAGES = ["🏠 Home", "📂 Study Pack", "🧮 Solver", "📈 Graphing Calculator", "📐 Cheat Sheet", "🎲 Probability Lab",
-         "📋 Stat Tables", "📊 Stats Lab", "📝 Exam Mode", "📅 Exam Planner"]
+         "📋 Stat Tables", "📊 Stats Lab", "📝 Exam Mode", "📅 Exam Planner", "🗂️ Assessment Generator"]
 
 st.markdown(THEME_CSS, unsafe_allow_html=True)
 
@@ -2215,6 +2490,9 @@ HOME_FEATURES = [
     ("📅", "Exam Planner", "📅 Exam Planner", "#8b5cf6", "#ede9fe", "Step 5 · Plan",
      "A smart timetable from your test scores: weak topics first, breaks, spaced revision, calendar export.",
      ["Clock times", "Replan", "📆 Calendar"]),
+    ("🗂️", "Assessment Generator", "🗂️ Assessment Generator", "#1e3a8a", "#e0e7ff", "For teachers",
+     "Make assignments, quizzes and semester projects for BSCS, BSSE, Applied Psychology, English and BBA, mapped to CLOs, with a marking rubric, in the NUML format.",
+     ["📄 Word", "📕 PDF", "Rubric", "CLOs"]),
 ]
 
 
@@ -2852,26 +3130,29 @@ def page_study_pack():
     st.header(pack.get("title") or "Your study pack")
     st.caption(f"From: {pack.get('source', 'your file')} · {pack.get('formulas_added', 0)} new formula(s) were added to the "
                "📐 Cheat Sheet under their subject (marked 📌).")
-    sections = ["📝 Summary", "💡 Concepts", "📐 Formulas", "✍️ Solved examples", "🆕 More practice",
+    sections = ["📝 Summary", "💡 Concepts", "🧭 When to use it", "📐 Formulas", "✍️ Solved examples", "🆕 More practice",
                 "❓ Quiz", "🃏 Flashcards", "🎯 Likely exam questions", "💬 Ask your notes"]
     # A remembered selector (instead of st.tabs) so the page stays on the chosen section after any click.
     sec = st.radio("Section", sections, horizontal=True, key="pack_section", label_visibility="collapsed")
     st.divider()
     if sec == sections[0]:
-        for s in pack["summary"]:
-            st.markdown(f"- {s}")
+        render_summary_cards(pack["summary"])
         voice_player([(f"Point {i}", speakable(x)) for i, x in enumerate(pack["summary"], 1)],
                      "summary_voice", "Listen to the summary")
-    if sec == sections[1]:
-        for c in pack["concepts"]:
-            st.markdown(f"**{c['term']}** — {c['explanation']}")
     if sec == sections[2]:
+        render_decision_tab(pack)
+    if sec == sections[1]:
+        render_concept_cards(pack["concepts"])
+        voice_player([(c["term"], speakable(c["explanation"]
+                                            + (" For example, " + c["example"] if c.get("example") else "")))
+                      for c in pack["concepts"]], "concepts_voice", "Listen to the concepts")
+    if sec == sections[3]:
         if not pack["formulas"]:
             st.info("No formulas found in this material.")
         for f in pack["formulas"]:
             st.markdown(f"**{f['name']}** — {f['meaning']}")
             show_latex(f["latex"])
-    if sec == sections[3]:
+    if sec == sections[4]:
         if st.session_state.get("pack_msg"):
             st.info(st.session_state.pop("pack_msg"))
         if not pack["examples"]:
@@ -2893,15 +3174,16 @@ def page_study_pack():
             with st.spinner("Writing fully solved examples on your topics…"):
                 _add_examples(n_new)
             st.rerun()
-    if sec == sections[4]:
-        more_practice_tab(pack)
     if sec == sections[5]:
+        more_practice_tab(pack)
+    if sec == sections[6]:
         if pack.get("quiz"):
             render_quiz(pack["quiz"], "pack_quiz", f"Study pack: {pack.get('title', '')}")
         else:
             st.info("No quiz for this pack.")
-    if sec == sections[6]:
-        cards = [(c["term"], c["explanation"], False) for c in pack["concepts"]] + \
+    if sec == sections[7]:
+        cards = [(c["term"], c["explanation"] + (f"\n\n✏️ Example: {c['example']}" if c.get("example") else ""), False)
+                 for c in pack["concepts"]] + \
                 [(f["name"], f["latex"], True) for f in pack["formulas"]]
         if not cards:
             st.info("No flashcards yet.")
@@ -2912,7 +3194,7 @@ def page_study_pack():
             st.markdown(f"### {front}")
             if st.toggle("Show answer", key=f"flip_{idx}"):
                 show_latex(back) if is_math else st.markdown(back)
-    if sec == sections[7]:
+    if sec == sections[8]:
         if st.session_state.get("pack_msg"):
             st.info(st.session_state.pop("pack_msg"))
         if not pack["exam_questions"]:
@@ -2923,7 +3205,7 @@ def page_study_pack():
                 st.rerun()
         for q in pack["exam_questions"]:
             st.markdown(f"- {q}")
-    if sec == sections[8]:
+    if sec == sections[9]:
         st.caption("Answers come only from your uploaded file.")
         with st.form("ask_notes"):
             q = st.text_input("Your question", placeholder="e.g. When do we use the t-test instead of the z-test?")
@@ -5298,9 +5580,741 @@ def page_graph():
         page_graph_3d()
 
 
+
+# --------------------------------------------------------------------------- #
+# 🗂️ Assessment Generator: assignments, quizzes and projects in the NUML format
+# --------------------------------------------------------------------------- #
+NUML_LOGO_B64 = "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"
+
+ASSESS_DEPTS = {  # short name: (department line, faculty)
+    "BSCS": ("COMPUTER SCIENCE", "ENGINEERING & COMPUTING"),
+    "BSSE": ("SOFTWARE ENGINEERING", "ENGINEERING & COMPUTING"),
+    "Applied Psychology": ("APPLIED PSYCHOLOGY", "SOCIAL SCIENCES"),
+    "English": ("ENGLISH", "ENGLISH STUDIES"),
+    "BBA": ("BUSINESS ADMINISTRATION", "MANAGEMENT SCIENCES"),
+}
+ASSESS_CONTEXT = {
+    "BSCS": "computer science: algorithms, data, networks, graphics, machine learning, software systems",
+    "BSSE": "software engineering: software metrics, testing, project effort, performance data, system design",
+    "Applied Psychology": "psychology: experiments, survey and questionnaire scores, reaction times, clinical and social data",
+    "English": "English studies: text and corpus data, word frequencies, reading scores, language surveys, linguistics",
+    "BBA": "business: sales, prices, costs, profit, marketing surveys, finance and supply chains",
+}
+ASSESS_COURSES = {
+    "Linear Algebra (SELA-203)": {
+        "code": "SELA-203", "title": "Linear Algebra",
+        "clos": [("CLO-1", "Solve a system of linear equations using Matrices", "C3 (Apply)"),
+                 ("CLO-2", "Apply the basic knowledge of vector spaces, eigenvalue and eigenvectors", "C3 (Apply)"),
+                 ("CLO-3", "Solve a system of linear equations using different methods", "C3 (Apply)")],
+        "weeks": [
+            ("CLO-1", "System of linear equations, matrix form of a linear system"),
+            ("CLO-1", "Gaussian elimination, Gauss-Jordan method, consistent and inconsistent systems"),
+            ("CLO-1", "Homogeneous systems, linear combinations, applications: traffic flow, electric circuits"),
+            ("CLO-1", "Determinants: geometric meaning, properties, Cramer's rule"),
+            ("CLO-2", "Cofactor method for the inverse; vectors in the plane and in Rn; vector form of a line"),
+            ("CLO-2", "Matrix transformations, domain and range, inverse of a matrix"),
+            ("CLO-2", "Vector spaces, subspaces, spanning sets, null and column spaces, basis and dimension"),
+            ("CLO-2", "Eigenvalues and eigenvectors: computing them and their properties"),
+            ("CLO-3", "Diagonalization, inner product, cross product"),
+            ("CLO-3", "Gram-Schmidt process, QR decomposition, least squares vector and error"),
+            ("CLO-3", "Orthogonal matrices, Hessenberg's theorem, Schur's theorem"),
+            ("CLO-3", "Elimination matrix, Ax = b by LU decomposition, the power method"),
+            ("CLO-3", "Singular value decomposition (SVD)"),
+        ],
+        # from the course outline: A1/Q1 -> CLO-1, A2/Q2 -> CLO-2, A3/Q3 -> CLO-3
+        "map": {1: ["CLO-1"], 2: ["CLO-2"], 3: ["CLO-3"], 4: ["CLO-3"]},
+        "project_clos": ["CLO-2", "CLO-3"],
+    },
+    "Statistics and Probability (MTSP-303)": {
+        "code": "MTSP-303", "title": "Statistics and Probability",
+        "clos": [("CLO-1", "Explain fundamental concepts related to probability and statistics and graphical representation", "C2 (Comprehension)"),
+                 ("CLO-2", "Solve problems by using probability formulas and probability distributions", "C3 (Application)"),
+                 ("CLO-3", "Apply basic statistical techniques such as regression, curve fitting to engineering data", "C3 (Application)")],
+        "weeks": [
+            ("CLO-1", "Descriptive and inferential statistics, population and sample, types of variables, data collection"),
+            ("CLO-1", "Central tendency, dispersion, quartiles; dot plot, stem-and-leaf, box-and-whisker plot"),
+            ("CLO-2", "Sets, Venn diagrams, counting sample points, sample space and events"),
+            ("CLO-2", "Probability axioms, conditional probability, independent events, additive and product rules, Bayes' rule"),
+            ("CLO-2", "Random variables, expectation, variance, linear combinations, Chebyshev's theorem"),
+            ("CLO-2", "Binomial and Poisson distributions"),
+            ("CLO-2", "Normal and standard normal distribution"),
+            ("CLO-2", "Random sampling, sampling distribution of means, Central Limit Theorem"),
+            ("CLO-3", "Linear regression with matrices, least squares and the fitted model"),
+            ("CLO-3", "Multiple linear regression, coefficient of correlation"),
+            ("CLO-2", "Tests of hypotheses, P-values, significance level"),
+            ("CLO-2", "Sampling distribution of S², chi-squared and t-distributions"),
+        ],
+        "map": {1: ["CLO-1", "CLO-2"], 2: ["CLO-2", "CLO-3"], 3: ["CLO-3"], 4: ["CLO-2", "CLO-3"]},
+        "project_clos": ["CLO-3"],
+        "split": 8,  # topics before the midterm (weeks 1-8) vs after
+    },
+    "Other course (type your own)": None,
+}
+ASSESS_LEVELS = ["Excellent", "Good", "Satisfactory", "Needs improvement"]
+ORDINALS = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th"}
+
+ASSESS_SYSTEM = """[task:assessment] You are an experienced university examiner in Pakistan writing ORIGINAL assessments
+for undergraduate students. Write in clear, simple academic English.
+OUTPUT TEXT RULE: the result is printed in Word and PDF, so NEVER use LaTeX, $ signs or markdown. Write maths in plain
+Unicode: x², x³, √x, ∫, Σ, ≤, ≥, ≠, →, ∞, θ, λ, μ, σ, ρ, χ², α, β, x̄, P(A|B), fractions as (a+b)/c. Put every matrix in
+"matrices" (each entry a string), and refer to it by name in the question text; never type a matrix inside the text.
+Make every question:
+- clearly mapped to ONE of the given CLOs, at that CLO's Bloom level;
+- built only on the given TOPICS, with complete data (all numbers needed);
+- set in the DEPARTMENT's context (real-looking situations from that field);
+- original: not copied from textbooks. If PERSONALISE is yes, include at least one question whose data uses the
+  student's roll number (e.g. "let k = last digit of your roll number"), so every student's answer is different.
+Marks of all questions add up exactly to TOTAL MARKS. The rubric rows' marks add up exactly to TOTAL MARKS.
+Rubric: 3-5 criteria matched to the CLOs (e.g. method, accuracy, interpretation, presentation), each with a clear,
+measurable descriptor for every level (Excellent, Good, Satisfactory, Needs improvement) that says what the student did.
+Return JSON:
+{"title": "short title of the task",
+ "intro": "1-2 sentences telling students what the task is about (optional)",
+ "questions": [{"text": "the full question, plain Unicode", "matrices": [{"name": "A", "rows": [["1","2"],["3","4"]]}],
+                "options": ["(only for MCQs) 4 options, no letters"], "marks": 2, "clo": "CLO-1", "bloom": "C3 Apply",
+                "answer": "model answer / key steps for the teacher, plain Unicode"}],
+ "project": {"objective": "...", "tasks": ["..."], "deliverables": ["..."], "data": "what data to use or collect",
+             "group": "group size and roles", "milestones": ["week: what is due"]},
+ "rubric": [{"criterion": "...", "clo": "CLO-1", "marks": 4, "levels": ["Excellent ...", "Good ...", "Satisfactory ...", "Needs improvement ..."]}]}
+For an Assignment or Quiz, "project" is {}. For a Project, "questions" holds 0-2 short guiding questions."""
+
+
+def _fit_marks(items: list, total: float, key: str = "marks") -> None:
+    """Scale marks so they add up exactly to total (keeps halves for small totals)."""
+    if not items or total <= 0:
+        return
+    vals = []
+    for it in items:
+        try:
+            vals.append(max(0.0, float(it.get(key) or 0)))
+        except (TypeError, ValueError):
+            vals.append(0.0)
+    s_ = sum(vals) or len(vals)
+    if not sum(vals):
+        vals = [1.0] * len(vals)
+    step = 0.5 if total <= 20 else 1.0
+    scaled = [round(v * total / s_ / step) * step for v in vals]
+    scaled = [max(step, v) for v in scaled]
+    diff = round((total - sum(scaled)) / step)
+    order = sorted(range(len(scaled)), key=lambda i: -scaled[i])
+    k = 0
+    while diff != 0 and order:
+        i = order[k % len(order)]
+        if diff > 0:
+            scaled[i] += step; diff -= 1
+        elif scaled[i] > step:
+            scaled[i] -= step; diff += 1
+        k += 1
+        if k > 1000:
+            break
+    for it, v in zip(items, scaled):
+        it[key] = int(v) if float(v).is_integer() else v
+
+
+def _mk(v) -> str:
+    return str(int(v)) if float(v).is_integer() else str(v)
+
+
+def generate_assessment(cfg_: dict) -> dict:
+    clo_text = "\n".join(f"{c[0]}: {c[1]} [{c[2]}]" for c in cfg_["clos"])
+    kind = cfg_["kind"]
+    shape = {
+        "Assignment": f"{cfg_['n_questions']} questions (long, multi-part problems allowed)",
+        "Quiz": f"{cfg_['n_questions']} questions: {cfg_['quiz_style']}",
+        "Project": "a semester project brief (objective, tasks, deliverables, data, group, milestones)",
+    }[kind]
+    user = (f"TYPE: {kind} no. {cfg_['number']}\nCOURSE: {cfg_['course_title']} ({cfg_['course_code']})\n"
+            f"DEPARTMENT: {cfg_['dept']} — context: {ASSESS_CONTEXT[cfg_['dept']]}\n"
+            f"CLOs to assess:\n{clo_text}\nTOPICS:\n- " + "\n- ".join(cfg_["topics"]) +
+            f"\nSHAPE: {shape}\nDIFFICULTY: {cfg_['difficulty']}\nTOTAL MARKS: {_mk(cfg_['total'])}\n"
+            f"PERSONALISE: {'yes' if cfg_['personalise'] else 'no'}\n"
+            f"Extra teacher notes: {cfg_.get('notes') or 'none'}")
+    out = llm_json(ASSESS_SYSTEM, user, temperature=0.6, max_tokens=7000, plain=True)
+    qs = []
+    for q in out.get("questions") or []:
+        if not isinstance(q, dict) or not str(q.get("text", "")).strip():
+            continue
+        mats = []
+        for m in q.get("matrices") or []:
+            if isinstance(m, dict) and isinstance(m.get("rows"), list) and m["rows"]:
+                rows = [[str(x) for x in r] if isinstance(r, list) else [str(r)] for r in m["rows"]]
+                mats.append({"name": str(m.get("name") or ""), "rows": rows})
+        qs.append({"text": str(q["text"]).replace("$", ""), "matrices": mats,
+                   "options": [str(o) for o in (q.get("options") or []) if str(o).strip()],
+                   "marks": q.get("marks", 1), "clo": str(q.get("clo") or ""), "bloom": str(q.get("bloom") or ""),
+                   "answer": str(q.get("answer") or "").replace("$", "")})
+    rub = []
+    for r in out.get("rubric") or []:
+        if isinstance(r, dict) and str(r.get("criterion", "")).strip():
+            lv = [str(x) for x in (r.get("levels") or [])][:4]
+            lv += [""] * (4 - len(lv))
+            rub.append({"criterion": str(r["criterion"]), "clo": str(r.get("clo") or ""), "marks": r.get("marks", 1), "levels": lv})
+    proj = out.get("project") if isinstance(out.get("project"), dict) else {}
+    if kind != "Project":
+        _fit_marks(qs, cfg_["total"])
+    _fit_marks(rub, cfg_["total"])
+    if not qs and kind != "Project":
+        raise ValueError("The AI returned no questions. Please try again.")
+    return {"title": str(out.get("title") or ""), "intro": str(out.get("intro") or "").replace("$", ""),
+            "questions": qs, "project": proj, "rubric": rub}
+
+
+def _heading_label(kind: str, number: int) -> str:
+    return {"Assignment": f"ASSIGNMENT NO: {number}", "Quiz": f"QUIZ NO: {number}", "Project": f"SEMESTER PROJECT NO: {number}"}[kind]
+
+
+def _info_rows(h: dict) -> list:
+    return [("Faculty", h["faculty"], "Department", h["department"]),
+            ("Course Code", h["code"], "Course Title", h["title"]),
+            ("Submission Date", h["date"], "Time", h["time"]),
+            ("Instructor Name", h["instructor"], "Total Marks", h["total"]),
+            ("Class Session", h["session"], "Semester", h["semester"])]
+
+
+def _roman(n: int) -> str:
+    return ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"][n - 1] if 1 <= n <= 10 else str(n)
+
+
+def build_assessment_docx(h: dict, a: dict, kind: str, number: int, key: bool) -> bytes:
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor, Cm
+    import base64 as _b64
+
+    FONT = "Bookman Old Style"
+    doc = Document()
+    for sec in doc.sections:
+        sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
+        sec.top_margin = sec.bottom_margin = Cm(1.6)
+        sec.left_margin = sec.right_margin = Cm(1.8)
+    st_ = doc.styles["Normal"]
+    st_.font.name = FONT
+    st_.font.size = Pt(11.5)
+    st_.element.rPr.rFonts.set(qn("w:eastAsia"), FONT)
+
+    def run(p, text, size=None, bold=False, color=None, underline=False, italic=False):
+        r = p.add_run(text)
+        r.font.name = FONT
+        r._element.rPr.rFonts.set(qn("w:eastAsia"), FONT)
+        if size:
+            r.font.size = Pt(size)
+        r.bold, r.underline, r.italic = bold, underline, italic
+        if color:
+            r.font.color.rgb = RGBColor.from_string(color)
+        return r
+
+    def para(align=None, before=0, after=2):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before, p.paragraph_format.space_after = Pt(before), Pt(after)
+        if align:
+            p.alignment = align
+        return p
+
+    def borders(table, on=True):
+        tbl = table._tbl
+        tblPr = tbl.tblPr
+        b = OxmlElement("w:tblBorders")
+        for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            e = OxmlElement(f"w:{edge}")
+            e.set(qn("w:val"), "single" if on else "nil")
+            e.set(qn("w:sz"), "6"); e.set(qn("w:space"), "0"); e.set(qn("w:color"), "000000")
+            b.append(e)
+        tblPr.append(b)
+
+    def fixed(table, widths):
+        """Fixed layout + exact column widths (Word otherwise stretches tables)."""
+        table.autofit = False
+        tblPr = table._tbl.tblPr
+        lay = OxmlElement("w:tblLayout"); lay.set(qn("w:type"), "fixed"); tblPr.append(lay)
+        tw = OxmlElement("w:tblW"); tw.set(qn("w:w"), str(int(sum(w.twips if hasattr(w, "twips") else w / 635 for w in widths))))
+        tw.set(qn("w:type"), "dxa")
+        for old in tblPr.findall(qn("w:tblW")):
+            tblPr.remove(old)
+        tblPr.append(tw)
+        grid = table._tbl.tblGrid
+        for gc, w in zip(grid.findall(qn("w:gridCol")), widths):
+            gc.set(qn("w:w"), str(int(w / 635)))
+        for row in table.rows:
+            for c, w in zip(row.cells, widths):
+                c.width = w
+
+    def shade(cell, hex_):
+        tcPr = cell._tc.get_or_add_tcPr()
+        sh = OxmlElement("w:shd")
+        sh.set(qn("w:val"), "clear"); sh.set(qn("w:color"), "auto"); sh.set(qn("w:fill"), hex_)
+        tcPr.append(sh)
+
+    def cell_text(cell, text, bold=False, size=11, align=None, color=None):
+        cell.text = ""
+        p = cell.paragraphs[0]
+        p.paragraph_format.space_after = Pt(0)
+        if align:
+            p.alignment = align
+        run(p, str(text), size=size, bold=bold, color=color)
+
+    # ---- letterhead
+    head = doc.add_table(rows=1, cols=2)
+    borders(head, False)
+    fixed(head, [Cm(3.3), Cm(14.1)])
+    c0, c1 = head.rows[0].cells
+    p = c0.paragraphs[0]
+    p.add_run().add_picture(io.BytesIO(_b64.b64decode(NUML_LOGO_B64)), width=Cm(3.0))
+    lines = [("NATIONAL UNIVERSITY OF MODERN LANGUAGES", 14, "808080"),
+             (h["campus"], 13, "F2C94C"),
+             (f"DEPARTMENT OF {h['department']}", 13, "8497B0")]
+    c1.text = ""
+    for i, (t, sz, col) in enumerate(lines):
+        pp = c1.paragraphs[0] if i == 0 else c1.add_paragraph()
+        pp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        pp.paragraph_format.space_after = Pt(2)
+        if i == 0:
+            pp.paragraph_format.space_before = Pt(14)
+        run(pp, t, size=sz, bold=True, color=col)
+    rule = para(after=6)
+    pPr = rule._p.get_or_add_pPr()
+    pb = OxmlElement("w:pBdr"); bot = OxmlElement("w:bottom")
+    bot.set(qn("w:val"), "single"); bot.set(qn("w:sz"), "8"); bot.set(qn("w:space"), "1"); bot.set(qn("w:color"), "A6A6A6")
+    pb.append(bot); pPr.append(pb)
+
+    # ---- title + info table
+    run(para(WD_ALIGN_PARAGRAPH.CENTER, before=8, after=8), _heading_label(kind, number), size=16, bold=True, underline=True)
+    info = doc.add_table(rows=5, cols=4)
+    borders(info, True)
+    info.alignment = WD_TABLE_ALIGNMENT.CENTER
+    fixed(info, [Cm(3.6), Cm(5.8), Cm(2.9), Cm(5.1)])
+    for r, row in enumerate(_info_rows(h)):
+        for c, val in enumerate(row):
+            cell_text(info.rows[r].cells[c], val, bold=(c in (1, 3)), size=11)
+
+    # ---- instructions
+    run(para(before=10, after=2), "Instructions:", size=13, bold=True)
+    for i, ins in enumerate(h["instructions"], 1):
+        p = para(after=1)
+        p.paragraph_format.left_indent = Cm(0.9)
+        p.paragraph_format.first_line_indent = Cm(-0.7)
+        run(p, f"{_roman(i)}.   {ins}", size=11)
+
+    if a.get("title") or a.get("intro"):
+        p = para(before=10, after=2)
+        if a.get("title"):
+            run(p, a["title"], size=12.5, bold=True, color="1F3864")
+        if a.get("intro"):
+            run(para(after=4), a["intro"], size=11, italic=True)
+
+    # ---- project brief
+    pj = a.get("project") or {}
+    if kind == "Project" and pj:
+        def block(title, items):
+            if not items:
+                return
+            run(para(before=8, after=2), title, size=12, bold=True, color="1F3864")
+            for it in (items if isinstance(items, list) else [items]):
+                p = para(after=1)
+                p.paragraph_format.left_indent = Cm(0.6)
+                run(p, f"•  {it}", size=11)
+        block("Objective", pj.get("objective"))
+        block("Tasks", pj.get("tasks"))
+        block("Data", pj.get("data"))
+        block("Deliverables", pj.get("deliverables"))
+        block("Group", pj.get("group"))
+        block("Milestones", pj.get("milestones"))
+
+    # ---- questions
+    if a["questions"]:
+        run(para(before=10, after=4), "Guiding questions" if kind == "Project" else "Questions", size=13, bold=True)
+    for i, q in enumerate(a["questions"], 1):
+        p = para(before=6, after=2)
+        run(p, f"Q{i}.  ", size=11.5, bold=True)
+        run(p, q["text"], size=11.5)
+        for m in q["matrices"]:
+            mp = para(after=0)
+            mp.paragraph_format.left_indent = Cm(1.0)
+            run(mp, f"{m['name']} =" if m["name"] else "", size=11.5, bold=True)
+            ncol = max(len(r) for r in m["rows"])
+            t = doc.add_table(rows=len(m["rows"]), cols=ncol)
+            t.alignment = WD_TABLE_ALIGNMENT.LEFT
+            tblPr = t._tbl.tblPr
+            ind = OxmlElement("w:tblInd"); ind.set(qn("w:w"), str(int(Cm(2.2) / 635))); ind.set(qn("w:type"), "dxa")
+            tblPr.append(ind)
+            bd = OxmlElement("w:tblBorders")
+            for edge in ("left", "right"):
+                e = OxmlElement(f"w:{edge}")
+                e.set(qn("w:val"), "single"); e.set(qn("w:sz"), "12"); e.set(qn("w:space"), "0"); e.set(qn("w:color"), "000000")
+                bd.append(e)
+            tblPr.append(bd)
+            fixed(t, [Cm(1.3)] * ncol)
+            for ri, row in enumerate(m["rows"]):
+                for ci in range(ncol):
+                    cell_text(t.rows[ri].cells[ci], row[ci] if ci < len(row) else "", size=11.5, align=WD_ALIGN_PARAGRAPH.CENTER)
+        for oi, o in enumerate(q["options"]):
+            op = para(after=0)
+            op.paragraph_format.left_indent = Cm(1.0)
+            run(op, f"({'abcdefgh'[oi]})  {o}", size=11)
+        tag = para(WD_ALIGN_PARAGRAPH.RIGHT, after=2)
+        meta = "[" if kind == "Project" else f"[{_mk(q['marks'])} mark{'s' if float(q['marks']) != 1 else ''}  ·  "
+        meta = meta.replace("[  ·  ", "[")
+        meta += "  ·  ".join(x for x in (q["clo"], q["bloom"]) if x) + "]"
+        run(tag, meta, size=9.5, italic=True, color="595959")
+
+    # ---- rubric
+    if a["rubric"]:
+        brk = para(before=4)
+        brk.add_run().add_break(WD_BREAK.PAGE)
+        run(para(WD_ALIGN_PARAGRAPH.CENTER, after=6), "ASSESSMENT RUBRIC", size=14, bold=True, underline=True)
+        run(para(WD_ALIGN_PARAGRAPH.CENTER, after=8), f"{h['title']}  ·  {_heading_label(kind, number).title()}  ·  Total marks: {h['total']}", size=10.5, italic=True)
+        cols = ["Criterion", "CLO"] + ASSESS_LEVELS + ["Marks"]
+        t = doc.add_table(rows=1, cols=len(cols))
+        borders(t, True)
+        t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        wids = [Cm(3.0), Cm(1.6), Cm(2.6), Cm(2.6), Cm(2.6), Cm(2.6), Cm(1.6)]
+        fills = ["1F3864", "1F3864", "2E7D32", "1565C0", "EF6C00", "C62828", "1F3864"]
+        for c, name in enumerate(cols):
+            cell = t.rows[0].cells[c]
+            shade(cell, fills[c])
+            cell_text(cell, name, bold=True, size=8.5, align=WD_ALIGN_PARAGRAPH.CENTER, color="FFFFFF")
+        for r in a["rubric"]:
+            cells = t.add_row().cells
+            vals = [r["criterion"], r["clo"]] + r["levels"] + [_mk(r["marks"])]
+            for c, v in enumerate(vals):
+                cell_text(cells[c], v, bold=(c == 0), size=9.5,
+                          align=WD_ALIGN_PARAGRAPH.CENTER if c in (1, 6) else None)
+        fixed(t, wids)
+        tot = t.add_row().cells
+        merged = tot[0].merge(tot[5])
+        cell_text(merged, "Total", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.RIGHT)
+        cell_text(tot[6], _mk(sum(float(r["marks"]) for r in a["rubric"])), bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER)
+        cl = para(before=8)
+        run(cl, "CLOs assessed:  ", size=10, bold=True)
+        run(cl, ";  ".join(f"{c[0]}: {c[1]}" for c in h["clos"]), size=10)
+
+    # ---- answer key
+    if key and any(q["answer"] for q in a["questions"]):
+        brk = para()
+        brk.add_run().add_break(WD_BREAK.PAGE)
+        run(para(WD_ALIGN_PARAGRAPH.CENTER, after=8), "ANSWER KEY (teacher copy, do not distribute)", size=13, bold=True, color="C62828")
+        for i, q in enumerate(a["questions"], 1):
+            p = para(before=4, after=2)
+            run(p, f"Q{i}.  ", bold=True)
+            run(p, q["answer"] or "—", size=11)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@st.cache_resource(show_spinner=False)
+def _pdf_fonts() -> tuple:
+    """Register a Unicode serif font for the PDF (DejaVu Serif, else Tinos); returns (regular, bold, italic)."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    import tempfile as _tf
+    sets = [("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf")]
+    folder = os.path.join(_tf.gettempdir(), "mm_fonts")
+    base = "https://raw.githubusercontent.com/google/fonts/main/apache/tinos/"
+    tinos = tuple(os.path.join(folder, n) for n in ("Tinos-Regular.ttf", "Tinos-Bold.ttf", "Tinos-Italic.ttf"))
+    if not all(os.path.exists(p) for p in sets[0]) and not all(os.path.exists(p) for p in tinos):
+        try:
+            import requests as _rq
+            os.makedirs(folder, exist_ok=True)
+            for pth in tinos:
+                r = _rq.get(base + os.path.basename(pth), timeout=20)
+                if r.ok and r.content[:4] in (b"\x00\x01\x00\x00", b"true"):
+                    open(pth, "wb").write(r.content)
+        except Exception:
+            pass
+    sets.append(tinos)
+    for reg, bold, ital in sets:
+        if all(os.path.exists(p) for p in (reg, bold, ital)):
+            try:
+                pdfmetrics.registerFont(TTFont("MMSerif", reg))
+                pdfmetrics.registerFont(TTFont("MMSerif-Bold", bold))
+                pdfmetrics.registerFont(TTFont("MMSerif-Italic", ital))
+                return "MMSerif", "MMSerif-Bold", "MMSerif-Italic"
+            except Exception:
+                continue
+    return "Times-Roman", "Times-Bold", "Times-Italic"
+
+
+def build_assessment_pdf(h: dict, a: dict, kind: str, number: int, key: bool) -> bytes:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.units import cm
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage,
+                                    PageBreak, KeepTogether, HRFlowable)
+    import base64 as _b64
+    from html import escape as esc
+
+    REG, BOLD, ITAL = _pdf_fonts()
+    S = lambda name, **kw: ParagraphStyle(name, fontName=kw.pop("font", REG), fontSize=kw.pop("size", 11),
+                                          leading=kw.pop("leading", None) or kw.get("fs", 11) * 1.3 + 3, **kw)
+    body = S("b", size=11, leading=15)
+    small = S("s", size=9.5, leading=12)
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=1.8 * cm, rightMargin=1.8 * cm, topMargin=1.5 * cm, bottomMargin=1.5 * cm,
+                            title=_heading_label(kind, number).title(), author=h["instructor"])
+    W = A4[0] - 3.6 * cm
+    story = []
+
+    logo = RLImage(io.BytesIO(_b64.b64decode(NUML_LOGO_B64)), width=3.0 * cm, height=3.0 * cm)
+    lines = [Paragraph("NATIONAL UNIVERSITY OF MODERN LANGUAGES", S("h1", font=BOLD, size=13.2, leading=17, alignment=TA_CENTER, textColor=colors.HexColor("#808080"))),
+             Paragraph(esc(h["campus"]), S("h2", font=BOLD, size=12, leading=16, alignment=TA_CENTER, textColor=colors.HexColor("#E0B43A"))),
+             Paragraph(esc(f"DEPARTMENT OF {h['department']}"), S("h3", font=BOLD, size=12.5, leading=16, alignment=TA_CENTER, textColor=colors.HexColor("#8497B0")))]
+    lh = Table([[logo, lines]], colWidths=[3.3 * cm, W - 3.3 * cm])
+    lh.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    story += [lh, HRFlowable(width="100%", thickness=0.8, color=colors.HexColor("#A6A6A6"), spaceBefore=4, spaceAfter=10)]
+    story.append(Paragraph(f"<u>{esc(_heading_label(kind, number))}</u>", S("t", font=BOLD, size=15, leading=20, alignment=TA_CENTER)))
+    story.append(Spacer(1, 8))
+    lab = S("lab", size=10.5, leading=13)
+    rows = [[Paragraph(esc(r[0]), lab), Paragraph(esc(str(r[1])), S("v", font=BOLD, size=10.5, leading=13)),
+             Paragraph(esc(r[2]), lab), Paragraph(esc(str(r[3])), S("v2", font=BOLD, size=10.5, leading=13))] for r in _info_rows(h)]
+    info = Table(rows, colWidths=[3.5 * cm, 5.9 * cm, 2.8 * cm, W - 12.2 * cm])
+    info.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.6, colors.black), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                              ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+    story += [info, Spacer(1, 10), Paragraph("Instructions:", S("i", font=BOLD, size=12.5, leading=16))]
+    for i, ins in enumerate(h["instructions"], 1):
+        story.append(Paragraph(f"{_roman(i)}.&nbsp;&nbsp;&nbsp;{esc(ins)}", S(f"in{i}", size=10.5, leading=14, leftIndent=26, firstLineIndent=-18)))
+    if a.get("title"):
+        story += [Spacer(1, 8), Paragraph(esc(a["title"]), S("tt", font=BOLD, size=12.5, leading=16, textColor=colors.HexColor("#1F3864")))]
+    if a.get("intro"):
+        story.append(Paragraph(esc(a["intro"]), S("ii", font=ITAL, size=10.5, leading=14)))
+
+    pj = a.get("project") or {}
+    if kind == "Project" and pj:
+        for title, items in (("Objective", pj.get("objective")), ("Tasks", pj.get("tasks")), ("Data", pj.get("data")),
+                             ("Deliverables", pj.get("deliverables")), ("Group", pj.get("group")), ("Milestones", pj.get("milestones"))):
+            if not items:
+                continue
+            story += [Spacer(1, 6), Paragraph(title, S("pt" + title, font=BOLD, size=12, leading=15, textColor=colors.HexColor("#1F3864")))]
+            for it in (items if isinstance(items, list) else [items]):
+                story.append(Paragraph("•&nbsp;&nbsp;" + esc(str(it)), S("pi", size=10.5, leading=14, leftIndent=14)))
+
+    if a["questions"]:
+        story += [Spacer(1, 10), Paragraph("Guiding questions" if kind == "Project" else "Questions", S("qh", font=BOLD, size=12.5, leading=16))]
+    for i, q in enumerate(a["questions"], 1):
+        part = [Spacer(1, 5), Paragraph(f"<font name='{BOLD}'>Q{i}.</font>&nbsp;&nbsp;{esc(q['text'])}", body)]
+        for m in q["matrices"]:
+            ncol = max(len(r) for r in m["rows"])
+            data = [[r[c] if c < len(r) else "" for c in range(ncol)] for r in m["rows"]]
+            mt = Table(data, colWidths=[1.3 * cm] * ncol)
+            mt.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, -1), REG), ("FONTSIZE", (0, 0), (-1, -1), 11),
+                                    ("ALIGN", (0, 0), (-1, -1), "CENTER"), ("LINEBEFORE", (0, 0), (0, -1), 1.2, colors.black),
+                                    ("LINEAFTER", (-1, 0), (-1, -1), 1.2, colors.black)]))
+            name = Paragraph(f"<font name='{BOLD}'>{esc(m['name'])} =</font>" if m["name"] else "", body)
+            row = Table([[name, mt]], colWidths=[2.6 * cm, None])
+            row.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (0, 0), 28)]))
+            part += [Spacer(1, 3), row]
+        for oi, o in enumerate(q["options"]):
+            part.append(Paragraph(f"({'abcdefgh'[oi]})&nbsp;&nbsp;{esc(o)}", S("o", size=10.5, leading=14, leftIndent=28)))
+        bits = ([] if kind == "Project" else [f"{_mk(q['marks'])} mark{'s' if float(q['marks']) != 1 else ''}"]) + \
+               [x for x in (q["clo"], q["bloom"]) if x]
+        meta = "[" + " · ".join(bits) + "]"
+        part.append(Paragraph(esc(meta), S("m", font=ITAL, size=9, leading=11, alignment=TA_RIGHT, textColor=colors.HexColor("#595959"))))
+        story.append(KeepTogether(part))
+
+    if a["rubric"]:
+        story += [PageBreak(), Paragraph("<u>ASSESSMENT RUBRIC</u>", S("rh", font=BOLD, size=14, leading=18, alignment=TA_CENTER)),
+                  Paragraph(esc(f"{h['title']} · {_heading_label(kind, number).title()} · Total marks: {h['total']}"),
+                            S("rs", font=ITAL, size=10, leading=13, alignment=TA_CENTER)), Spacer(1, 8)]
+        hdr = ["Criterion", "CLO"] + ASSESS_LEVELS + ["Marks"]
+        wh = ParagraphStyle("wh", fontName=BOLD, fontSize=9, leading=11, textColor=colors.white, alignment=TA_CENTER)
+        cell = ParagraphStyle("c", fontName=REG, fontSize=8.5, leading=10.5)
+        cellb = ParagraphStyle("cb", fontName=BOLD, fontSize=8.5, leading=10.5)
+        data = [[Paragraph(x, wh) for x in hdr]]
+        for r in a["rubric"]:
+            data.append([Paragraph(esc(r["criterion"]), cellb), Paragraph(esc(r["clo"]), cell)] +
+                        [Paragraph(esc(x), cell) for x in r["levels"]] + [Paragraph(_mk(r["marks"]), cellb)])
+        data.append([Paragraph("Total", cellb), "", "", "", "", "", Paragraph(_mk(sum(float(r["marks"]) for r in a["rubric"])), cellb)])
+        cw = [2.9 * cm, 1.55 * cm] + [(W - 6.0 * cm) / 4] * 4 + [1.55 * cm]
+        rt = Table(data, colWidths=cw, repeatRows=1)
+        fills = ["#1F3864", "#1F3864", "#2E7D32", "#1565C0", "#EF6C00", "#C62828", "#1F3864"]
+        style = [("GRID", (0, 0), (-1, -1), 0.5, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                 ("SPAN", (0, -1), (5, -1)), ("ALIGN", (0, -1), (5, -1), "RIGHT"),
+                 ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F2F2F2"))]
+        style += [("BACKGROUND", (c, 0), (c, 0), colors.HexColor(f)) for c, f in enumerate(fills)]
+        rt.setStyle(TableStyle(style))
+        story += [rt, Spacer(1, 8), Paragraph("<font name='%s'>CLOs assessed:</font> %s" % (BOLD, esc(";  ".join(f"{c[0]}: {c[1]}" for c in h["clos"]))), small)]
+
+    if key and any(q["answer"] for q in a["questions"]):
+        story += [PageBreak(), Paragraph("ANSWER KEY (teacher copy, do not distribute)", S("ak", font=BOLD, size=13, leading=17, alignment=TA_CENTER, textColor=colors.HexColor("#C62828"))), Spacer(1, 6)]
+        for i, q in enumerate(a["questions"], 1):
+            story.append(Paragraph(f"<font name='{BOLD}'>Q{i}.</font>&nbsp;&nbsp;{esc(q['answer'] or '—')}", body))
+            story.append(Spacer(1, 4))
+    doc.build(story)
+    return buf.getvalue()
+
+
+def page_assessment():
+    page_header("🗂️ Assessment Generator", "Make an **assignment**, **quiz** or **semester project** for BSCS, BSSE, Applied "
+                "Psychology, English or BBA, mapped to your CLOs, with a marking rubric, in the NUML format. Download it as "
+                "Word or PDF.", style="assess")
+    c1, c2, c3 = st.columns(3)
+    kind = c1.radio("What do you want to make?", ["Assignment", "Quiz", "Project"], horizontal=True, key="as_kind")
+    dept = c2.selectbox("Department", list(ASSESS_DEPTS), index=1, key="as_dept")
+    number = c3.selectbox(f"Which {kind.lower()}?", [1, 2, 3, 4], format_func=lambda n: f"{ORDINALS[n]} {kind.lower()}",
+                          key="as_num")
+
+    course_name = st.selectbox("Course", list(ASSESS_COURSES), key="as_course")
+    course = ASSESS_COURSES[course_name]
+    if course is None:
+        o1, o2 = st.columns([2, 1])
+        c_title = o1.text_input("Course title", placeholder="e.g. Business Statistics", key="as_ctitle")
+        c_code = o2.text_input("Course code", placeholder="e.g. BBA-215", key="as_ccode")
+        clo_raw = st.text_area("CLOs (one per line, e.g. “CLO-1: Explain … | C2”)", height=90, key="as_clos_raw",
+                               placeholder="CLO-1: Describe data using graphs and summary measures | C2\nCLO-2: Apply probability rules to business problems | C3")
+        topic_raw = st.text_area("Topics to cover (one per line)", height=90, key="as_topics_raw")
+        all_clos = []
+        for line in clo_raw.splitlines():
+            if line.strip():
+                head, _, lvl = line.partition("|")
+                cid, _, txt_ = head.partition(":")
+                if not txt_:
+                    cid, txt_ = f"CLO-{len(all_clos) + 1}", head
+                all_clos.append((cid.strip(), txt_.strip(), lvl.strip() or "C3 (Apply)"))
+        if not all_clos:
+            all_clos = [("CLO-1", "Course learning outcome (type yours above)", "C3 (Apply)")]
+        chosen_ids = st.multiselect("CLOs to assess", [c[0] for c in all_clos], default=[c[0] for c in all_clos][:2], key="as_clo_pick_o")
+        topics = [t.strip() for t in topic_raw.splitlines() if t.strip()]
+        c_title = c_title or "Course"
+    else:
+        c_title, c_code = course["title"], course["code"]
+        all_clos = course["clos"]
+        default_ids = course["project_clos"] if kind == "Project" else course["map"].get(number, ["CLO-1"])
+        chosen_ids = st.multiselect("CLOs to assess (from the course outline)", [c[0] for c in all_clos], default=default_ids,
+                                    format_func=lambda cid: next(f"{c[0]}: {c[1]}" for c in all_clos if c[0] == cid),
+                                    key=f"as_clo_pick_{course_name}_{kind}_{number}")
+        weeks = course["weeks"]
+        if kind == "Project":
+            default_topics = [w[1] for w in weeks if w[0] in chosen_ids]
+        elif "split" in course:  # stats: 1st = before midterm, 2nd = after
+            before, after = weeks[:course["split"]], weeks[course["split"]:]
+            pool = before if number == 1 else after if number == 2 else weeks
+            default_topics = [w[1] for w in pool if w[0] in chosen_ids] or [w[1] for w in pool]
+        else:
+            default_topics = [w[1] for w in weeks if w[0] in chosen_ids]
+        topics = st.multiselect("Topics (from the weekly plan)", [w[1] for w in weeks], default=default_topics,
+                                key=f"as_topics_{course_name}_{kind}_{number}_{'-'.join(chosen_ids)}")
+    clos = [c for c in all_clos if c[0] in chosen_ids] or all_clos[:1]
+
+    s1, s2, s3, s4 = st.columns(4)
+    default_total = {"Assignment": 10, "Quiz": 10, "Project": 20}[kind]
+    total = s1.number_input("Total marks", 1, 100, default_total, key=f"as_total_{kind}")
+    nq = s2.number_input("Questions", 1, 25, {"Assignment": 4, "Quiz": 5, "Project": 2}[kind], key=f"as_nq_{kind}",
+                         disabled=kind == "Project")
+    difficulty = s3.selectbox("Difficulty", ["Easy", "Medium", "Exam level (hard)"], index=1, key="as_diff")
+    quiz_style = s4.selectbox("Quiz type", ["Mixed: MCQs + short questions", "Only MCQs", "Only short questions"],
+                              key="as_qstyle", disabled=kind != "Quiz")
+    k1, k2 = st.columns(2)
+    personalise = k1.checkbox("Personalise with roll number (stops copy-paste)", value=kind == "Assignment", key=f"as_pers_{kind}")
+    with_key = k2.checkbox("Add answer key (teacher copy, last page)", value=False, key="as_key")
+    notes = st.text_input("Extra notes for the AI (optional)", placeholder="e.g. include one real-life application; avoid proofs",
+                          key="as_notes")
+
+    dept_line, faculty = ASSESS_DEPTS[dept]
+    default_ins = ["Please don't copy-paste the assignment. Copy-paste causes zero marks.",
+                   "Submit your assignment in hard format in the given time frame."]
+    if kind == "Quiz":
+        default_ins = ["Attempt all questions. Mobile phones and notes are not allowed.",
+                       "Write your answers clearly; show working for numerical questions."]
+    if kind == "Project":
+        default_ins = ["Work in the given groups. Every member must contribute and present.",
+                       "Copied or AI-written work will get zero marks.",
+                       "Submit the report in hard and soft form and present in the given week."]
+    with st.expander("📝 Header details (as they will print)", expanded=False):
+        h1, h2 = st.columns(2)
+        faculty = h1.text_input("Faculty", faculty, key=f"as_fac_{dept}")
+        dept_line = h2.text_input("Department", dept_line, key=f"as_dline_{dept}")
+        campus = h1.text_input("Campus line", "MIRPUR AJ&K CAMPUS", key="as_campus")
+        c_code = h2.text_input("Course code", c_code, key=f"as_code_{course_name}")
+        c_title = h1.text_input("Course title", c_title, key=f"as_title_{course_name}")
+        due = h2.date_input("Submission date", dt.date.today() + dt.timedelta(days=7 if kind != "Quiz" else 0), key=f"as_due_{kind}")
+        time_txt = h1.text_input("Time", {"Assignment": "Before class", "Quiz": "20 minutes", "Project": "—"}[kind], key=f"as_time_{kind}")
+        instructor = h2.text_input("Instructor name", "Dr Assad Rehman", key="as_instr")
+        session_ = h1.text_input("Class session", "", placeholder="e.g. 2024-2028", key="as_session")
+        semester = h2.text_input("Semester", "", placeholder="e.g. 3rd", key="as_sem")
+        ins_raw = st.text_area("Instructions (one per line)", "\n".join(default_ins), height=90, key=f"as_ins_{kind}")
+    header = {"faculty": faculty.upper(), "department": dept_line.upper(), "campus": campus.upper(), "code": c_code,
+              "title": c_title, "date": due.strftime("%d %B %Y"), "time": time_txt, "instructor": instructor,
+              "total": _mk(total), "session": session_, "semester": semester,
+              "instructions": [x.strip() for x in ins_raw.splitlines() if x.strip()], "clos": clos}
+
+    if st.button(f"✨ Generate {ORDINALS[number]} {kind.lower()} + rubric", type="primary", disabled=not topics,
+                 key="as_go") and need_ai():
+        with st.spinner(f"Writing the {kind.lower()} and its rubric…"):
+            try:
+                st.session_state.assess = {
+                    "data": generate_assessment(dict(kind=kind, number=number, dept=dept, course_title=c_title,
+                                                     course_code=c_code, clos=clos, topics=topics, n_questions=int(nq),
+                                                     quiz_style=quiz_style, difficulty=difficulty, total=float(total),
+                                                     personalise=personalise, notes=notes)),
+                    "kind": kind, "number": number}
+            except Exception as e:
+                st.error(ai_error(e))
+    if not topics:
+        st.caption("Pick or type at least one topic.")
+
+    res = st.session_state.get("assess")
+    if not res:
+        st.info("Choose the options above and press **Generate**. You can edit the header details before downloading.")
+        return
+    a, kind_r, num_r = res["data"], res["kind"], res["number"]
+    st.markdown(f"### {_heading_label(kind_r, num_r)}" + (f" · {a['title']}" if a.get("title") else ""))
+    if a.get("intro"):
+        st.caption(a["intro"])
+    pj = a.get("project") or {}
+    if kind_r == "Project" and pj:
+        for title, items in (("🎯 Objective", pj.get("objective")), ("🛠️ Tasks", pj.get("tasks")), ("📊 Data", pj.get("data")),
+                             ("📦 Deliverables", pj.get("deliverables")), ("👥 Group", pj.get("group")), ("🗓️ Milestones", pj.get("milestones"))):
+            if items:
+                st.markdown(f"**{title}**")
+                for it in (items if isinstance(items, list) else [items]):
+                    st.markdown(f"- {it}")
+    colours = ["#4f46e5", "#0891b2", "#db2777", "#059669", "#d97706", "#2563eb"]
+    for i, q in enumerate(a["questions"], 1):
+        with st.container(border=True):
+            st.markdown(f"<span style='background:{colours[(i - 1) % 6]};color:#fff;border-radius:999px;padding:2px 12px;"
+                        f"font-weight:700;'>Q{i}</span>&nbsp; <span style='color:#64748b;font-size:.9rem;'>"
+                        + html.escape(" · ".join(([] if kind_r == "Project" else [f"{_mk(q['marks'])} marks"]) +
+                                                 [x for x in (q["clo"], q["bloom"]) if x])) + "</span>", unsafe_allow_html=True)
+            st.markdown(q["text"].replace("*", "\\*"))
+            for m in q["matrices"]:
+                body = r" \\ ".join(" & ".join(r) for r in m["rows"])
+                st.latex(f"{m['name']} = " + r"\begin{bmatrix}" + body + r"\end{bmatrix}" if m["name"] else r"\begin{bmatrix}" + body + r"\end{bmatrix}")
+            for oi, o in enumerate(q["options"]):
+                st.markdown(f"({'abcdefgh'[oi]}) {o}")
+            if with_key and q["answer"]:
+                with st.expander("🔑 Answer key"):
+                    st.markdown(q["answer"])
+    if a["rubric"]:
+        st.markdown("#### 🧾 Rubric")
+        st.dataframe(pd.DataFrame([{"Criterion": r["criterion"], "CLO": r["clo"], **dict(zip(ASSESS_LEVELS, r["levels"])),
+                                    "Marks": _mk(r["marks"])} for r in a["rubric"]]), hide_index=True, **WIDE)
+        st.caption(f"Rubric total: {_mk(sum(float(r['marks']) for r in a['rubric']))} · Question total: "
+                   f"{_mk(sum(float(q['marks']) for q in a['questions']))}" if a["questions"] and kind_r != "Project" else "")
+    fname = f"{kind_r}_{num_r}_{re.sub(r'[^A-Za-z0-9]+', '_', header['title'])}_{dept}".replace("__", "_")
+    d1, d2 = st.columns(2)
+    try:
+        d1.download_button("📄 Download Word (.docx)", build_assessment_docx(header, a, kind_r, num_r, with_key), f"{fname}.docx",
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document", key="as_dl_docx", **WIDE)
+    except Exception as e:
+        d1.error(f"Word file could not be made: {e}")
+    try:
+        d2.download_button("📕 Download PDF", build_assessment_pdf(header, a, kind_r, num_r, with_key), f"{fname}.pdf",
+                           "application/pdf", key="as_dl_pdf", **WIDE)
+    except Exception as e:
+        d2.error(f"PDF could not be made: {e}")
+    st.caption("Tip: change the header details above (date, session, semester), and the downloads update straight away.")
+
+
 ROUTES = {"🏠 Home": page_home, "📂 Study Pack": page_study_pack, "🧮 Solver": page_solver,
           "📈 Graphing Calculator": page_graph,
           "📐 Cheat Sheet": page_cheatsheet, "🎲 Probability Lab": page_probability, "📋 Stat Tables": page_tables,
-          "📊 Stats Lab": page_stats_lab, "📝 Exam Mode": page_exam, "📅 Exam Planner": page_planner}
+          "📊 Stats Lab": page_stats_lab, "📝 Exam Mode": page_exam, "📅 Exam Planner": page_planner,
+          "🗂️ Assessment Generator": page_assessment}
 ROUTES[page]()
 st.sidebar.caption("Made with Streamlit · Groq · SymPy · SciPy — all free.")
