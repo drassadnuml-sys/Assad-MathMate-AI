@@ -4503,7 +4503,7 @@ def axis_box(x_text: str, y_text: str) -> None:
 
 
 def how_to(steps: list, tips: str = "") -> None:
-    with st.expander("📘 How to make this chart yourself (step by step)", expanded=False):
+    with st.expander("📘 How to make this chart yourself (step by step)", expanded=True):
         for i, s_ in enumerate(steps, 1):
             st.markdown(f"**Step {i}.** {s_}")
         if tips:
@@ -4550,6 +4550,179 @@ def _cc_resize(df: pd.DataFrame, rows: int, cols: int) -> pd.DataFrame:
                               for c in df.columns})
         df = pd.concat([df, extra], ignore_index=True)
     return df.iloc[:rows].reset_index(drop=True)
+
+
+def _nice_step(top: float) -> float:
+    """A friendly scale step (1, 2, 2.5, 5 × 10^k) giving about 5–10 marks up to `top`."""
+    if not np.isfinite(top) or top <= 0:
+        return 1.0
+    raw = top / 6
+    p = 10 ** np.floor(np.log10(raw))
+    for m in (1, 2, 2.5, 5, 10):
+        if m * p >= raw:
+            return float(m * p)
+    return float(10 * p)
+
+
+def _scale_text(top: float, what: str = "y-axis") -> str:
+    s = _nice_step(top)
+    end = np.ceil(top / s) * s
+    marks = ", ".join(_f(v) for v in np.arange(0, end + s / 2, s)[:12])
+    return (f"Choose a scale for the **{what}**: the largest value is **{_f(top)}**, so go from 0 to **{_f(end)}** "
+            f"in steps of **{_f(s)}** (marks at {marks}). Use the same spacing between all marks.")
+
+
+def _list(pairs, n=12):
+    out = "; ".join(pairs[:n])
+    return out + ("; …" if len(pairs) > n else "")
+
+
+def cc_steps(name: str, c: dict) -> list:
+    """Step-by-step drawing procedure for each chart, using the student's own numbers."""
+    lab, ys = c.get("lab", []), c.get("ys", [])
+    finish = "Write a **title** at the top, **label both axes** (with units if any), and add a **key (legend)** if you used colours."
+    if name in ("Pie chart", "Donut chart"):
+        y, tot = c["y"], c["total"]
+        angles = [v / tot * 360 for v in y]
+        st_ = [f"**Add up** all the values to get the total: {' + '.join(_f(v) for v in y[:12])}{' + …' if len(y) > 12 else ''} = **{_f(tot)}**.",
+               "**Find each slice's angle** with angle = (value ÷ total) × 360°: " +
+               _list([f"{l_}: {_f(v)} ÷ {_f(tot)} × 360 = **{_f(a, 1)}°**" for l_, v, a in zip(lab, y, angles)]) + ".",
+               f"**Check** that the angles add up to 360° (here {_f(sum(angles), 1)}°; a small difference is only rounding).",
+               "**Find each percentage** too (value ÷ total × 100) to write on the slices: " +
+               _list([f"{l_} = {_f(v / tot * 100, 1)}%" for l_, v in zip(lab, y)]) + ".",
+               "Draw a **circle** with a compass and draw one **radius** straight up from the centre to the top (12 o'clock).",
+               f"Put the **protractor** on that radius and measure the first angle (**{_f(angles[0], 1)}°** for {lab[0]}) clockwise; "
+               "draw the second radius.",
+               "From the new line, measure the next angle, and so on until all slices are drawn. The last slice should close exactly "
+               "on the first line.",
+               "**Colour** each slice differently and write its **name and percentage** inside (or beside it with a line)."]
+        if name == "Donut chart":
+            st_.append(f"Draw a smaller circle (about half the radius) in the middle and write the total (**{_f(tot)}**) inside it.")
+        return st_ + ["Write a **title** above the chart and add a **key** if the labels do not fit on the slices."]
+    if name in ("Bar chart", "Horizontal bar chart"):
+        y, h = c["y"], name.startswith("Horizontal")
+        cat_ax, val_ax = ("y-axis (vertical)", "x-axis (horizontal)") if h else ("x-axis (horizontal)", "y-axis (vertical)")
+        return [f"Draw two axes at right angles. The **{cat_ax}** is for the categories ({c['label']}); the **{val_ax}** is for "
+                f"**{ys[0]}**.",
+                f"Mark the **{len(lab)} categories** along the {cat_ax.split(' ')[0]} with **equal widths and equal gaps**: "
+                f"{', '.join(lab[:12])}{', …' if len(lab) > 12 else ''}.",
+                _scale_text(float(np.nanmax(y)), val_ax.split(" ")[0]) + " The scale must start at **0**.",
+                f"Draw each bar {'across to' if h else 'up to'} its value: " +
+                _list([f"{l_} → **{_f(v)}**" for l_, v in zip(lab, y)]) + ".",
+                "All bars must have the **same width**; only their " + ("length" if h else "height") + " shows the value.",
+                "Write the value at the end of each bar (optional, but it helps the reader).",
+                finish]
+    if name in ("Grouped (multiple) bar chart", "Stacked bar chart"):
+        vals = c["vals"]
+        if name.startswith("Grouped"):
+            top = float(np.nanmax([np.nanmax(vals[s]) for s in ys]))
+            return [f"Draw the axes: categories ({c['label']}) on the **x-axis**, values on the **y-axis**.",
+                    f"Choose one **colour for each series**: {', '.join(ys)}. Draw a small **key** showing them.",
+                    _scale_text(top) + " Start at 0.",
+                    f"For each category draw **{len(ys)} bars side by side** (touching each other), one per series, then leave a gap "
+                    "before the next category.",
+                    f"Example for **{lab[0]}**: " + ", ".join(f"{s} bar up to **{_f(vals[s][0])}**" for s in ys) + ".",
+                    "Repeat for every category: " + _list([f"{l_}: " + "/".join(_f(vals[s][i]) for s in ys) for i, l_ in enumerate(lab)], 8) + ".",
+                    finish]
+        totals = [float(np.nansum([vals[s][i] for s in ys])) for i in range(len(lab))]
+        cum = []
+        run_ = 0.0
+        for s in ys:
+            cum.append(f"{s} from {_f(run_)} to {_f(run_ + (vals[s][0] if np.isfinite(vals[s][0]) else 0))}")
+            run_ += vals[s][0] if np.isfinite(vals[s][0]) else 0
+        return [f"Draw the axes: categories ({c['label']}) on the **x-axis**, values on the **y-axis**.",
+                "**Add up** the series for each category to get the full bar height: " +
+                _list([f"{l_} = {' + '.join(_f(vals[s][i]) for s in ys)} = **{_f(t)}**" for i, (l_, t) in enumerate(zip(lab, totals))], 8) + ".",
+                _scale_text(max(totals)) + " Start at 0.",
+                f"Choose a **colour for each series** ({', '.join(ys)}) and draw a key.",
+                f"Build each bar from the bottom up. For **{lab[0]}**: " + "; ".join(cum) + ".",
+                "Do the same for every category: each new piece starts where the previous one ended.",
+                finish]
+    if name in ("Line chart", "Area chart"):
+        vals = c["vals"]
+        top = float(np.nanmax([np.nanmax(vals[s]) for s in ys])) if name == "Line chart" else \
+            float(np.nanmax(np.nansum(np.vstack([vals[s] for s in ys]), axis=0)))
+        st_ = [f"Draw the axes: **{c['label']}** on the x-axis (in order, equally spaced), values on the y-axis.",
+               _scale_text(top) + (" (for a stacked area chart the top is the largest total)." if name == "Area chart" and len(ys) > 1 else ""),
+               f"For **{ys[0]}**, put a dot above each label at its value: " +
+               _list([f"({l_}, **{_f(v)}**)" for l_, v in zip(lab, vals[ys[0]])], 10) + ".",
+               "Join the dots **in order** with straight lines using a ruler."]
+        if len(ys) > 1:
+            st_.append(f"Repeat for the other series ({', '.join(ys[1:])}) in different colours" +
+                       (", adding each one **on top of** the previous total" if name == "Area chart" else "") + ", and draw a key.")
+        if name == "Area chart":
+            st_.append("**Shade** the area between each line and the one below it (the first one down to the x-axis).")
+        return st_ + ["Look at the **trend**: is it going up, down, or staying level?", finish]
+    if name == "Scatter plot":
+        x, y = np.asarray(c["x"], float), np.asarray(c["y"], float)
+        n = len(x)
+        sx, sy, sxy, sx2 = x.sum(), y.sum(), (x * y).sum(), (x ** 2).sum()
+        st_ = [f"Draw the axes: **{c['xcol']}** on the x-axis and **{c['ycol']}** on the y-axis. The scales do **not** have to start at 0.",
+               f"Choose scales that cover x from {_f(x.min())} to {_f(x.max())} and y from {_f(y.min())} to {_f(y.max())}.",
+               "Plot **each row as one point** (x, y): " + _list([f"({_f(a)}, {_f(b)})" for a, b in zip(x, y)], 10) + ". Do not join the points.",
+               "Look at the pattern: points going **up to the right** = positive relationship; **down to the right** = negative; "
+               "no pattern = no relationship."]
+        if c.get("a") is not None:
+            b_, a_ = c["b"], c["a"]
+            st_ += [f"For the **line of best fit** ŷ = a + bx, find the sums: n = {n}, Σx = {_f(sx)}, Σy = {_f(sy)}, Σxy = {_f(sxy)}, Σx² = {_f(sx2)}.",
+                    f"Slope **b** = (nΣxy − ΣxΣy) ÷ (nΣx² − (Σx)²) = ({n}×{_f(sxy)} − {_f(sx)}×{_f(sy)}) ÷ ({n}×{_f(sx2)} − {_f(sx)}²) = **{_f(b_, 4)}**.",
+                    f"Intercept **a** = ȳ − b·x̄ = {_f(sy / n, 4)} − {_f(b_, 4)}×{_f(sx / n, 4)} = **{_f(a_, 4)}**.",
+                    f"Work out two points on the line, e.g. x = {_f(x.min())} → ŷ = {_f(a_ + b_ * x.min(), 3)} and x = {_f(x.max())} → "
+                    f"ŷ = {_f(a_ + b_ * x.max(), 3)}; plot them and join them with a ruler. The line passes through (x̄, ȳ) = "
+                    f"({_f(sx / n, 3)}, {_f(sy / n, 3)}).",
+                    f"The correlation **r = {_f(c['r'], 3)}** measures how close the points are to the line (−1 to +1)."]
+        return st_ + [finish]
+    if name in ("Histogram", "Frequency polygon"):
+        edges, counts = c["edges"], c["counts"]
+        mids = (edges[:-1] + edges[1:]) / 2
+        st_ = []
+        if c.get("raw") is not None:
+            v = c["raw"]
+            st_ += [f"Find the **range**: largest − smallest = {_f(np.max(v))} − {_f(np.min(v))} = {_f(np.max(v) - np.min(v))}.",
+                    f"Choose the **number of classes** k = {c['k']} (Sturges: 1 + 3.322 log n). Class width h = range ÷ k ≈ "
+                    f"**{_f(edges[1] - edges[0], 3)}**.",
+                    "Write the classes and **tally** each value into its class to get the frequencies (see the frequency table below)."]
+        else:
+            if c.get("gap"):
+                st_.append(f"Your classes have gaps (e.g. {lab[0]}, {lab[1]}), so find the **class boundaries**: subtract "
+                           f"{_f(c['gap'] / 2)} from each lower limit and add {_f(c['gap'] / 2)} to each upper limit "
+                           f"(first class becomes {_f(edges[0])} – {_f(edges[1])}).")
+            st_.append("Use the classes and frequencies from your table: " +
+                       _list([f"{_f(a, 2)}–{_f(b, 2)}: f = {_f(f_)}" for a, b, f_ in zip(edges[:-1], edges[1:], counts)], 10) + ".")
+        if name == "Histogram":
+            st_ += [f"Draw the axes: **class boundaries** on the x-axis (marks at {', '.join(_f(e, 2) for e in edges[:12])}), "
+                    "**frequency** on the y-axis.",
+                    _scale_text(float(np.max(counts))) + " Start at 0.",
+                    "Draw one bar for each class, **from its lower boundary to its upper boundary**, up to its frequency. "
+                    "The bars **touch** (no gaps), because the data are continuous.",
+                    "If the classes have **different widths**, make the height = frequency ÷ class width (frequency density).",
+                    finish]
+        else:
+            w = edges[1] - edges[0]
+            st_ += ["Find each class **midpoint** = (lower + upper) ÷ 2: " + _list([f"{_f(m, 2)}" for m in mids], 12) + ".",
+                    "Draw the axes: midpoints on the x-axis, frequency on the y-axis. " + _scale_text(float(np.max(counts))),
+                    "Plot a point at (midpoint, frequency) for every class: " +
+                    _list([f"({_f(m, 2)}, {_f(f_)})" for m, f_ in zip(mids, counts)], 10) + ".",
+                    f"Add an empty class at each end and plot ({_f(mids[0] - w, 2)}, 0) and ({_f(mids[-1] + w, 2)}, 0), so the "
+                    "polygon starts and ends on the x-axis.",
+                    "Join all the points in order with straight lines.", finish]
+        return st_
+    if name == "Box plot":
+        st_ = []
+        for s in ys:
+            k = c["box"][s]
+            n = int(k["n"])
+            st_.append(f"**{s}**: put the {n} values **in order**, then find the five numbers using positions (n + 1)/4, (n + 1)/2 and "
+                       f"3(n + 1)/4 = {_f((n + 1) / 4, 2)}, {_f((n + 1) / 2, 2)}, {_f(3 * (n + 1) / 4, 2)}: "
+                       f"min = **{_f(k['min'])}**, Q₁ = **{_f(k['q'][1])}**, median = **{_f(k['q'][2])}**, Q₃ = **{_f(k['q'][3])}**, "
+                       f"max = **{_f(k['max'])}**.")
+            st_.append(f"IQR = Q₃ − Q₁ = {_f(k['iqr'])}. Outlier **fences**: Q₁ − 1.5·IQR = {_f(k['fences'][0])} and Q₃ + 1.5·IQR = "
+                       f"{_f(k['fences'][1])}; any value outside them is an **outlier** (drawn as a dot).")
+        return st_ + ["Draw a **number line** (the value axis) covering the smallest to the largest value, with an even scale.",
+                      "Draw a **box** from Q₁ to Q₃ and a line across it at the **median**.",
+                      "Draw **whiskers** from the box out to the smallest and largest values that are not outliers; mark outliers as dots.",
+                      "If you draw several boxes, use the **same scale** for all so they can be compared.", finish]
+    return [CC_HOW.get(name, "")]
 
 
 def custom_chart_builder() -> None:
@@ -4646,6 +4819,7 @@ def custom_chart_builder() -> None:
     lab = data[label].tolist()
     fig = go.Figure()
     note = ""
+    ctx = {"lab": lab, "ys": ys, "label": label, "vals": {c_: data[c_].to_numpy(float) for c_ in values}}
     if name in ("Pie chart", "Donut chart"):
         y = data[ys[0]].fillna(0)
         if (y < 0).any() or y.sum() <= 0:
@@ -4655,6 +4829,7 @@ def custom_chart_builder() -> None:
                              textinfo="label+percent" if show_vals else "none", marker=dict(colors=palette * 10)))
         if name == "Donut chart":
             fig.add_annotation(text=f"Total<br><b>{_f(y.sum())}</b>", showarrow=False, font=dict(size=16))
+        ctx.update({"y": y.to_numpy(float), "total": float(y.sum())})
         tab = pd.DataFrame({label: lab, ys[0]: y, "Percent": (y / y.sum() * 100).round(2),
                             "Angle (°)": (y / y.sum() * 360).round(1)})
         with st.expander("📐 Working: percentage and angle of every slice", expanded=True):
@@ -4663,6 +4838,7 @@ def custom_chart_builder() -> None:
                        f"{_f(tab['Angle (°)'].sum(), 1)}°.")
     elif name in ("Bar chart", "Horizontal bar chart"):
         y = data[ys[0]]
+        ctx["y"] = y.to_numpy(float)
         h = name.startswith("Horizontal")
         fig.add_trace(go.Bar(x=y if h else lab, y=lab if h else y, orientation="h" if h else "v",
                              marker=dict(color=palette[:len(lab)] * 10, line=dict(color="#1E293B", width=1)),
@@ -4683,6 +4859,7 @@ def custom_chart_builder() -> None:
         fig.update_layout(xaxis_title=label, yaxis_title="Value")
     elif name == "Scatter plot":
         d = data[[xcol, ycol]].dropna()
+        ctx.update({"x": d[xcol].to_numpy(float), "y": d[ycol].to_numpy(float), "xcol": xcol, "ycol": ycol, "a": None})
         if len(d) < 2:
             st.warning("A scatter plot needs at least two rows with both x and y.")
             return
@@ -4692,6 +4869,7 @@ def custom_chart_builder() -> None:
         if d[xcol].nunique() > 1:
             b, a = np.polyfit(d[xcol], d[ycol], 1)
             r = float(np.corrcoef(d[xcol], d[ycol])[0, 1])
+            ctx.update({"a": float(a), "b": float(b), "r": r})
             xs = np.linspace(d[xcol].min(), d[xcol].max(), 50)
             fig.add_trace(go.Scatter(x=xs, y=a + b * xs, mode="lines", line=dict(color="#EF4444", width=2, dash="dash"),
                                      name=f"ŷ = {_f(a, 3)} + {_f(b, 3)}x"))
@@ -4706,6 +4884,7 @@ def custom_chart_builder() -> None:
                 return
             k = st.slider("Number of classes", 2, 20, int(np.ceil(1 + 3.322 * np.log10(len(v)))), key="cc_bins")
             counts, edges = np.histogram(v, bins=k)
+            ctx.update({"raw": v.to_numpy(float), "k": k})
         else:
             parsed = [_nums(re.sub(r"(\d)\s*(?:-|–|to)\s*(\d)", r"\1 \2", str(l_))) for l_ in lab]
             if not all(len(p_) >= 2 for p_ in parsed):
@@ -4716,11 +4895,13 @@ def custom_chart_builder() -> None:
             gap = max([lo[i + 1] - up[i] for i in range(len(lo) - 1)] + [0])
             edges = np.r_[lo - gap / 2, up[-1] + gap / 2]
             counts = data[ys[0]].fillna(0).to_numpy()
+            ctx["gap"] = gap
             if np.any(np.diff(edges) <= 0):
                 st.warning("Put the classes in increasing order.")
                 return
         mids = (edges[:-1] + edges[1:]) / 2
         w = np.diff(edges)
+        ctx.update({"edges": edges, "counts": counts})
         if name == "Histogram":
             fig.add_trace(go.Bar(x=mids, y=counts, width=w, marker=dict(color="#818CF8", line=dict(color="#312E81", width=1.5)),
                                  text=[_f(c) for c in counts] if show_vals else None, textposition="outside", name="frequency"))
@@ -4738,15 +4919,28 @@ def custom_chart_builder() -> None:
         for i, c in enumerate(ys):
             fig.add_trace(go.Box(y=data[c].dropna(), name=c, marker_color=palette[i % len(palette)], boxmean=True, boxpoints="all"))
         fig.update_layout(yaxis_title="Value")
-        q = {c: data[c].dropna().quantile([0, .25, .5, .75, 1]).round(3).tolist() for c in ys}
-        note = " · ".join(f"{c}: min {_f(v[0])}, Q1 {_f(v[1])}, median {_f(v[2])}, Q3 {_f(v[3])}, max {_f(v[4])}" for c, v in q.items())
+        ctx["box"] = {c: ungrouped_stats(data[c].dropna().tolist())["key"] for c in ys if data[c].notna().sum() >= 2}
+        ys = [c for c in ys if c in ctx["box"]]
+        ctx["ys"] = ys
+        if not ys:
+            st.warning("A box plot needs at least two numbers in a column.")
+            return
+        note = " · ".join(f"{c}: min {_f(k_['min'])}, Q1 {_f(k_['q'][1])}, median {_f(k_['q'][2])}, Q3 {_f(k_['q'][3])}, "
+                          f"max {_f(k_['max'])}" for c, k_ in ctx["box"].items())
     fig.update_layout(title=title, template="plotly_white", height=470, margin=dict(l=40, r=20, t=70, b=40),
                       legend=dict(orientation="h", y=-0.15))
     st.plotly_chart(fig, **WIDE)
     if note:
         st.info(note)
     st.caption("📷 To save the chart as a picture: hover over it and click the camera icon (top right of the chart).")
-    how_to([CC_HOW[name]])
+    try:
+        steps = cc_steps(name, ctx)
+    except Exception:
+        steps = [CC_HOW[name]]
+    with st.expander(f"📘 How to draw this {name.lower()} by hand: step by step (with your numbers)", expanded=True):
+        st.caption(CC_HOW[name])
+        for i, s_ in enumerate(steps, 1):
+            st.markdown(f"**Step {i}.** {s_}")
 
 
 def charts_section(df: pd.DataFrame, num: list, cat: list) -> None:
