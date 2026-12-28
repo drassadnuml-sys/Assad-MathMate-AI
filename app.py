@@ -1820,10 +1820,106 @@ def plan_ics(df: pd.DataFrame) -> str:
 # --------------------------------------------------------------------------- #
 # Document reading for Study Pack
 # --------------------------------------------------------------------------- #
+def _pymupdf_pages(data: bytes) -> list | None:
+    """Read a typed PDF with PyMuPDF: text in reading order, headings marked with '## ' (bigger or bold short lines).
+    Returns None if PyMuPDF is not installed or cannot open the file (then pypdf is used)."""
+    try:
+        import pymupdf
+    except Exception:
+        try:
+            import fitz as pymupdf  # older installs
+        except Exception:
+            return None
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        return None
+    pages = []
+    for i, page in enumerate(doc):
+        try:
+            d = page.get_text("dict", sort=True)
+            lines, sizes = [], []
+            for b in d.get("blocks", []):
+                for ln in b.get("lines", []):
+                    spans = [sp for sp in ln.get("spans", []) if sp.get("text", "").strip()]
+                    if not spans:
+                        continue
+                    text = "".join(sp["text"] for sp in ln["spans"]).strip()
+                    size = max(sp["size"] for sp in spans)
+                    bold = all((sp.get("flags", 0) & 16) or "bold" in sp.get("font", "").lower() for sp in spans)
+                    lines.append((text, size, bold))
+                    sizes += [sp["size"] for sp in spans for _ in sp["text"]]
+                lines.append(("", 0, False))  # blank line between blocks
+            body = float(np.median(sizes)) if sizes else 11.0
+            out = []
+            for text, size, bold in lines:
+                if not text:
+                    if out and out[-1] != "":
+                        out.append("")
+                    continue
+                heading = len(text) <= 90 and (size >= body * 1.25 or (bold and size >= body * 1.05 and len(text) <= 70)) \
+                    and not re.fullmatch(r"[\d\s.,]+", text)
+                out.append(("## " + text) if heading else text)
+            text_ = "\n".join(out).strip()
+            pages.append((f"Page {i + 1}", text_))
+        except Exception:
+            try:
+                pages.append((f"Page {i + 1}", page.get_text("text", sort=True) or ""))
+            except Exception:
+                pages.append((f"Page {i + 1}", ""))
+    return pages
+
+
+def page_text_quality(text: str) -> str:
+    """'empty' (a scan / picture), 'garbled' (maths or symbols that did not come through as text) or 'ok'."""
+    t = (text or "").strip()
+    if len(t) < 40:
+        return "empty"
+    bad = len(re.findall(r"[\ue000-\uf8ff\ufffd]|\(cid:\d+\)", t))
+    letters = len(re.findall(r"[A-Za-z]", t))
+    if bad >= 5 and bad > 0.02 * len(t):
+        return "garbled"
+    if letters < 0.25 * len(t) and len(re.findall(r"[^\w\s.,;:()\[\]+\-*/=<>|%$'\"!?]", t)) > 0.15 * len(t):
+        return "garbled"
+    # formulas that are pictures leave broken lines behind: "always", ".", "= value,", "(", ") or below ("
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    frag = [ln for ln in lines if re.fullmatch(r"[.,;:()\[\]=+\-•]+", ln) or re.search(r"(=|\(|,)\s*$", ln) or re.match(r"^[)=,.]", ln)]
+    if len(frag) >= 6 and len(frag) > 0.15 * len(lines):
+        return "garbled"
+    return "ok"
+
+
+def pdf_tables_markdown(data: bytes, max_pages: int = 6) -> str:
+    """Tables found by PyMuPDF in a typed PDF, as markdown (empty string if none or PyMuPDF missing)."""
+    try:
+        import pymupdf
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        return ""
+    out = []
+    for i, page in enumerate(doc):
+        if i >= max_pages:
+            break
+        try:
+            for t in page.find_tables().tables:
+                rows = [[re.sub(r"\s+", " ", str(c or "")).strip() for c in r] for r in (t.extract() or [])]
+                rows = [r for r in rows if any(r)]
+                if len(rows) >= 2:
+                    md = ["| " + " | ".join(rows[0]) + " |", "|" + "---|" * len(rows[0])]
+                    md += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+                    out.append(f"Table on page {i + 1}:\n" + "\n".join(md))
+        except Exception:
+            continue
+    return "\n\n".join(out)
+
+
 def extract_pages(name: str, data: bytes) -> list:
     low = name.lower()
     pages = []
     if low.endswith(".pdf"):
+        fast = _pymupdf_pages(data)
+        if fast is not None:
+            return fast
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(data))
@@ -3090,15 +3186,20 @@ def page_study_pack():
                 st.error(f"Couldn't read the file: {e}")
                 pages = None
             if pages is not None and up.name.lower().endswith(".pdf"):
-                empty = [i for i, (_, t) in enumerate(pages) if len(t.strip()) < 40]
+                quality = [page_text_quality(t) for _, t in pages]
+                empty = [i for i, q_ in enumerate(quality) if q_ != "ok"]
+                n_garbled = sum(1 for q_ in quality if q_ == "garbled")
                 fid = f"{up.name}_{zlib.crc32(data)}"
                 if empty:
-                    scanned = len(empty) == len(pages)
+                    scanned = all(q_ == "empty" for q_ in quality)
                     if scanned:
                         st.warning(f"🖨️ This PDF looks **scanned** (pictures of pages, {len(pages)} page(s)). "
                                    "MathMate can read it with AI, including handwriting and formulas.")
                     else:
-                        st.info(f"{len(empty)} page(s) have no typed text (pictures or scans). MathMate can read them with AI.")
+                        st.info(f"{len(empty)} page(s) need AI reading: " +
+                                ", ".join(x for x in (f"{len(empty) - n_garbled} with no typed text (pictures or scans)" if len(empty) > n_garbled else "",
+                                                      f"{n_garbled} where the maths symbols did not come through cleanly" if n_garbled else "") if x) +
+                                ". The other pages are read directly (fast, no AI needed).")
                     limit = st.slider("How many of these pages to read (free tier: keep it small)", 1,
                                       min(20, len(empty)), min(5, len(empty)), key="ocr_limit") if len(empty) > 1 else 1
                     todo = empty[:limit]
@@ -4745,7 +4846,10 @@ def extract_table_from_files(files: list) -> dict:
         if name.endswith(".pdf"):
             pages = extract_pages(f.name, data)
             typed = "\n".join(t for _, t in pages).strip()
-            if len(re.findall(r"\d", typed)) >= 6:
+            tables = pdf_tables_markdown(data)
+            if tables:  # PyMuPDF found real table cells: most reliable
+                texts.append(tables)
+            elif len(re.findall(r"\d", typed)) >= 6 and all(page_text_quality(t) != "garbled" for _, t in pages):
                 texts.append(typed)
             else:  # scanned PDF: read the first pages as pictures
                 for img in pdf_page_images(data, list(range(min(len(pages) or 1, 4)))):
