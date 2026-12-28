@@ -76,6 +76,9 @@ import zlib
 st.set_page_config(page_title="MathMate AI", page_icon="🧮", layout="wide")
 
 
+
+BRAND_FOOTER = "MathMate AI · Dr Assad Rehman (National University of Modern Languages)"
+
 def _new_width_api() -> bool:
     try:
         major, minor = (int(x) for x in st.__version__.split(".")[:2])
@@ -283,16 +286,53 @@ def lang_rule() -> str:
     return "Write explanations in simple, clear English for undergraduate students."
 
 
+_TEX_BFNRTU = {"bar", "beta", "binom", "bf", "big", "bigl", "bigr", "Big", "boldsymbol", "boxed", "bullet", "backslash", "bmod",
+               "frac", "forall", "flat", "nabla", "ne", "neq", "neg", "nu", "not", "notin", "nolimits", "nonumber", "newline",
+               "rho", "right", "rightarrow", "rangle", "rbrace", "rceil", "rfloor", "rm", "tau", "theta", "times", "text",
+               "textbf", "textit", "textrm", "tilde", "to", "top", "triangle", "tfrac", "tan", "tanh", "underline",
+               "underbrace", "uparrow", "upsilon", "unlhd", "vartheta"}
+
+
+def _escape_tex(raw: str) -> str:
+    """LaTeX inside JSON strings often arrives with single backslashes: \\bar becomes a backspace, \\alpha is invalid.
+    Double the backslash before LaTeX command names (keeping real JSON escapes such as a newline)."""
+    def fix(m):
+        word = m.group(1)
+        if word[0] not in "bfnrtu" or word in _TEX_BFNRTU:
+            return "\\\\" + word
+        return m.group(0)
+    return re.sub(r"(?<![\\])\\([A-Za-z]+)", fix, raw)
+
+
+_CTRL_FIX = [("\x08", "\\b"), ("\x0c", "\\f")]
+
+
+def repair_tex_text(obj):
+    """Undo JSON-escape damage in already-parsed text: backspace/form-feed/tab/CR that were really \\bar, \\frac, \\theta…"""
+    if isinstance(obj, str):
+        for a, b in _CTRL_FIX:
+            obj = obj.replace(a, b)
+        obj = re.sub(r"\t(?=(?:au|heta|imes|ext|ilde|frac|an|op|o)(?![a-z]))", lambda m: "\\t", obj)
+        obj = re.sub(r"\r(?=(?:ho|ight|angle|m)(?![a-z]))", lambda m: "\\r", obj)
+        return obj
+    if isinstance(obj, list):
+        return [repair_tex_text(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: repair_tex_text(v) for k, v in obj.items()}
+    return obj
+
+
 def _parse_json(raw: str) -> dict:
     raw = (raw or "").strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+    raw = _escape_tex(raw)
     try:
-        return json.loads(raw)
+        return repair_tex_text(json.loads(raw))
     except json.JSONDecodeError:
         m = re.search(r"\{.*\}", raw, flags=re.S)
         if not m:
             raise ValueError("The AI did not return valid JSON. Please try again or choose another model.")
-        return json.loads(m.group(0))
+        return repair_tex_text(json.loads(m.group(0)))
 
 
 MATH_RULE = ("\nFORMATTING RULE: in every text field, put ALL math inside dollar signs, e.g. "
@@ -546,7 +586,12 @@ def _wrap_run(tokens: list) -> str:
 
 def fix_math(text) -> str:
     """Wrap bare LaTeX in $...$ so Streamlit renders it as math. Text already using $ is left alone."""
-    if not isinstance(text, str) or not text or "$" in text or not _MATHY.search(text):
+    if not isinstance(text, str) or not text or "$" in text:
+        return text
+    text = re.sub(r"\\(bar|hat|tilde)\s*\{?\s*([A-Za-z])\s*\}?\s*_?\{?(\d)\}?", r"\\\1{\2}_\3", text)
+    text = re.sub(r"\\(bar|hat|tilde)\s+([A-Za-z])\b", r"\\\1{\2}", text)
+    text = re.sub(r"(?<![A-Za-z0-9_\\])([xyszpnu])(\d)(?=\s*(?:=|<|>|\\le|\\ge)\s*-?\d)", r"\1_\2", text)
+    if not _MATHY.search(text):
         return text
     toks = [t for t in re.split(r"\s+", text) if t]
     flags = [_is_math_token(t) for t in toks]
@@ -1508,9 +1553,9 @@ def cheat_sheet_html(groups: dict) -> str:
         "h2{font-size:14px;border-bottom:2px solid #2b6cb0;color:#2b6cb0;margin:12px 0 6px}"
         ".grid{columns:2;column-gap:14px}.card{break-inside:avoid;border:1px solid #ddd;border-radius:6px;"
         "padding:6px 8px;margin:0 0 8px}.m{overflow-x:auto}.s{color:#555}"
-        "@media print{body{margin:8mm}}</style></head><body>"
+        ".mm-foot{position:fixed;bottom:0;left:0;right:0;text-align:center;font-size:10px;color:#555;border-top:1px solid #ccc;padding:3px 0;background:#fff}body{padding-bottom:30px}@media print{body{margin:8mm}}</style></head><body>"
         "<h1>MathMate AI — Exam Cheat Sheet</h1><p>Open in a browser and press Ctrl+P to print or save as PDF.</p>"
-        + "".join(parts) + "</body></html>"
+        + "".join(parts) + "<div class='mm-foot'>" + html.escape(BRAND_FOOTER) + "</div></body></html>"
     )
 
 
@@ -2039,6 +2084,7 @@ def decision_markdown(g: dict) -> str:
     ck = g["checklist"]
     out += ["", "## 7. Decision checklist", f"- **Use if:** {ck['use_if']}", f"- **Avoid if:** {ck['avoid_if']}",
             f"- **Try instead:** {ck['try_instead']}"]
+    out += ["", "---", f"*{BRAND_FOOTER}*"]
     return "\n".join(out)
 
 
@@ -2170,6 +2216,7 @@ def pack_markdown(pack: dict) -> str:
     for g in (pack.get("guides") or {}).values():
         out += ["", decision_markdown(g).replace("# Decision guide", "## Decision guide", 1)]
     out += ["## Likely exam questions"] + [f"- {q}" for q in pack["exam_questions"]]
+    out = [ln for ln in out if ln != f"*{BRAND_FOOTER}*"] + ["", "---", f"*{BRAND_FOOTER}*"]
     return "\n".join(out)
 
 
@@ -4192,9 +4239,9 @@ def table_html(title: str, df: pd.DataFrame, decimals: int, note: str) -> str:
             "body{font-family:Arial,sans-serif;margin:16px}h1{font-size:18px}p{font-size:12px;color:#444}"
             "table{border-collapse:collapse;font-size:11px}th,td{border:1px solid #ccc;padding:2px 6px;text-align:right}"
             "thead th{background:#2b6cb0;color:#fff}tbody th{background:#eef4fb}tr:nth-child(even) td{background:#fafafa}"
-            "@media print{body{margin:6mm}}</style></head><body><h1>" + html.escape(title) + "</h1><p>"
+            ".mm-foot{position:fixed;bottom:0;left:0;right:0;text-align:center;font-size:10px;color:#555;border-top:1px solid #ccc;padding:3px 0;background:#fff}body{padding-bottom:30px}@media print{body{margin:6mm}}</style></head><body><h1>" + html.escape(title) + "</h1><p>"
             + html.escape(note) + " Generated exactly with SciPy by MathMate AI. Press Ctrl+P to print.</p>"
-            + body + "</body></html>")
+            + body + "<div class='mm-foot'>" + html.escape(BRAND_FOOTER) + "</div></body></html>")
 
 
 def page_tables():
@@ -4623,50 +4670,1146 @@ def decision(p: float, alpha: float) -> str:
             else f"p = {p:.4g} ≥ α = {alpha} → **fail to reject H₀** (not statistically significant).")
 
 
-def page_stats_lab():
-    page_header('📊 Stats Lab', "Upload a CSV (or use the sample) → descriptive statistics, charts and hypothesis tests, "
-               "each explained in plain words, with the Python code.", style='stats')
-    up = st.file_uploader("CSV file", type=["csv"])
-    if up is not None:
+# --------------------------------------------------------------------------- #
+# 📊 Stats Lab: data input (CSV, typed raw data, frequency table, grouped classes, photo/PDF of a table)
+#    and full descriptive statistics with worked steps and graphs, for ungrouped and grouped data
+# --------------------------------------------------------------------------- #
+def _f(v, d: int = 4) -> str:
+    """Tidy number for display (no trailing zeros)."""
+    try:
+        v = float(v)
+    except Exception:
+        return str(v)
+    if not np.isfinite(v):
+        return "—"
+    if abs(v - round(v)) < 1e-9 and abs(v) < 1e12:
+        return str(int(round(v)))
+    s = f"{v:.{d}f}".rstrip("0").rstrip(".")
+    return s if s not in ("-0", "") else "0"
+
+
+def _nums(text: str) -> list:
+    return [float(t) for t in re.findall(r"-?\d+(?:\.\d+)?", str(text or "").replace("−", "-"))]
+
+
+def parse_raw_values(text: str) -> list:
+    """'12, 15 18; 20\n22' -> [12, 15, 18, 20, 22]"""
+    return _nums(text)
+
+
+def parse_freq_text(text: str) -> pd.DataFrame:
+    """Lines like '3 5' or '3: 5' or '3, 5' -> value x and frequency f."""
+    rows = []
+    for ln in str(text or "").splitlines():
+        v = _nums(ln)
+        if len(v) >= 2:
+            rows.append({"x": v[0], "f": v[1]})
+    return pd.DataFrame(rows, columns=["x", "f"])
+
+
+def parse_grouped_text(text: str) -> pd.DataFrame:
+    """Lines like '10-20 5', '10 – 20 : 5', '10 to 20, 5' -> Lower, Upper, f (a minus between numbers = a range)."""
+    rows = []
+    for ln in str(text or "").splitlines():
+        ln = re.sub(r"(\d)\s*(?:-|–|—|to|upto|up to)\s*(\d)", r"\1 \2", ln.replace("−", "-"))
+        v = _nums(ln)
+        if len(v) >= 3:
+            rows.append({"Lower": v[0], "Upper": v[1], "f": v[2]})
+    return pd.DataFrame(rows, columns=["Lower", "Upper", "f"])
+
+
+SAMPLE_RAW = "45, 52, 38, 61, 55, 47, 52, 66, 49, 58, 52, 41, 70, 53, 60, 44, 52, 57, 63, 50"
+SAMPLE_FREQ = pd.DataFrame({"x": [0, 1, 2, 3, 4, 5], "f": [4, 9, 12, 8, 5, 2]})
+SAMPLE_GROUPED = pd.DataFrame({"Lower": [10, 20, 30, 40, 50, 60], "Upper": [20, 30, 40, 50, 60, 70],
+                               "f": [5, 8, 15, 20, 10, 2]})
+
+TABLE_EXTRACT_SYSTEM = """[task:table_extract] You turn the text of a statistics table (read from a photo, scan or PDF)
+into clean JSON. Decide which kind it is:
+- "grouped": class intervals with frequencies (e.g. 10-20 | 5). Give "classes": [{"lower": number, "upper": number, "f": number}].
+- "freq": single values with frequencies (e.g. x = 2, f = 7). Give "values": [{"x": number, "f": number}].
+- "raw": just a list of observations. Give "raw": [numbers].
+- "dataset": a table with several named columns (e.g. student, hours, marks). Give "columns": [names] and "rows": [[cells]].
+Copy the numbers EXACTLY; do not calculate, round or invent anything. Ignore totals rows (like "Total" or "Σf").
+Return JSON: {"kind": "...", "title": "short title of the table", "classes": [], "values": [], "raw": [], "columns": [], "rows": []}"""
+
+TABLE_OCR_PROMPT = ("Transcribe the statistics table(s) in this image EXACTLY as a markdown table, with the header row. "
+                    "Write class intervals like 10-20. Include every row and every number; do not calculate anything. "
+                    "If there is no table, transcribe the numbers in reading order.")
+
+
+def extract_table_from_files(files: list) -> dict:
+    """Photos / scans / PDFs -> structured table (dict as TABLE_EXTRACT_SYSTEM)."""
+    texts = []
+    for f in files:
+        data, name = f.getvalue(), f.name.lower()
+        if name.endswith(".pdf"):
+            pages = extract_pages(f.name, data)
+            typed = "\n".join(t for _, t in pages).strip()
+            if len(re.findall(r"\d", typed)) >= 6:
+                texts.append(typed)
+            else:  # scanned PDF: read the first pages as pictures
+                for img in pdf_page_images(data, list(range(min(len(pages) or 1, 4)))):
+                    texts.append(ocr_image(img, TABLE_OCR_PROMPT))
+        else:
+            texts.append(ocr_image(data, TABLE_OCR_PROMPT))
+    text = "\n\n".join(texts)[:12000]
+    if not text.strip():
+        raise RuntimeError("No text could be read from the file(s).")
+    out = llm_json(TABLE_EXTRACT_SYSTEM, f"TABLE TEXT:\n{text}", temperature=0.0, max_tokens=4000, plain=True)
+    out["source_text"] = text
+    return out
+
+
+def scan_to_frames(t: dict) -> dict:
+    """The AI's JSON -> editable DataFrames for each kind."""
+    cl = [{"Lower": _nums(c.get("lower"))[0], "Upper": _nums(c.get("upper"))[0], "f": _nums(c.get("f"))[0]}
+          for c in t.get("classes") or [] if isinstance(c, dict) and _nums(c.get("lower")) and _nums(c.get("upper")) and _nums(c.get("f"))]
+    fv = [{"x": _nums(v.get("x"))[0], "f": _nums(v.get("f"))[0]}
+          for v in t.get("values") or [] if isinstance(v, dict) and _nums(v.get("x")) and _nums(v.get("f"))]
+    raw = [x for v in t.get("raw") or [] for x in _nums(v)[:1]]
+    ds = None
+    cols, rows = t.get("columns") or [], t.get("rows") or []
+    if cols and rows:
+        rows = [list(r)[:len(cols)] + [None] * (len(cols) - len(r)) for r in rows if isinstance(r, list)]
+        ds = pd.DataFrame(rows, columns=[str(c) for c in cols])
+        for c in ds.columns:
+            conv = pd.to_numeric(ds[c], errors="coerce")
+            if conv.notna().mean() >= 0.8:
+                ds[c] = conv
+    return {"grouped": pd.DataFrame(cl, columns=["Lower", "Upper", "f"]), "freq": pd.DataFrame(fv, columns=["x", "f"]),
+            "raw": ", ".join(_f(x) for x in raw), "dataset": ds}
+
+
+def stats_input() -> dict:
+    """Data source picker. Returns {"kind": raw|freq|grouped|df, ...} or None."""
+    sources = ["🧪 Sample dataset", "📄 CSV file", "✍️ Type raw (ungrouped) data", "🔢 Frequency table (ungrouped)",
+               "📦 Grouped data (class intervals)", "📷 Photo, scan or PDF of a table"]
+    src = st.radio("Where is your data?", sources, horizontal=True, key="stats_source")
+    if src == sources[0]:
+        st.info("Using a sample dataset (study hours vs marks). Choose another option above to use your own data.")
+        return {"kind": "df", "df": sample_data(), "label": "Sample dataset"}
+    if src == sources[1]:
+        up = st.file_uploader("CSV file", type=["csv"])
+        if up is None:
+            st.info("Upload a CSV file (first row = column names).")
+            return None
         try:
-            df = pd.read_csv(up)
+            return {"kind": "df", "df": pd.read_csv(up), "label": up.name}
         except Exception as e:
             st.error(f"Couldn't read the CSV: {e}")
-            return
+            return None
+    if src == sources[2]:
+        st.caption("Type or paste the observations, separated by commas, spaces or new lines.")
+        txt = st.text_area("Raw data", SAMPLE_RAW, height=110, key="raw_text")
+        vals = parse_raw_values(txt)
+        if len(vals) < 2:
+            st.warning("Enter at least two numbers.")
+            return None
+        st.caption(f"Read **{len(vals)}** values.")
+        return {"kind": "raw", "values": vals, "label": "Raw data"}
+    if src == sources[3]:
+        st.caption("Each row: a value **x** and how many times it occurs (**f**). Edit the cells, add or delete rows.")
+        with st.expander("📋 Paste instead (one row per line, e.g. `3  7`)"):
+            p = st.text_area("Paste x and f", "", height=100, key="freq_paste")
+            if st.button("Use pasted table", key="freq_paste_btn") and p.strip():
+                st.session_state.freq_base = parse_freq_text(p)
+                st.session_state.pop("freq_editor", None)
+        base = st.session_state.get("freq_base", SAMPLE_FREQ)
+        t = st.data_editor(base, num_rows="dynamic", key="freq_editor", **WIDE,
+                           column_config={"x": st.column_config.NumberColumn("Value x"),
+                                          "f": st.column_config.NumberColumn("Frequency f", min_value=0)})
+        t = t.dropna()
+        if len(t) < 2 or t["f"].sum() <= 0:
+            st.warning("Enter at least two rows with frequencies.")
+            return None
+        return {"kind": "freq", "x": t["x"].astype(float).tolist(), "f": t["f"].astype(float).tolist(), "label": "Frequency table"}
+    if src == sources[4]:
+        st.caption("Each row: a class (**Lower – Upper**) and its frequency **f**. Both 10–20, 20–30 and 10–19, 20–29 styles work.")
+        with st.expander("📋 Paste instead (one class per line, e.g. `10-20  5`)"):
+            p = st.text_area("Paste classes and frequencies", "", height=110, key="grp_paste")
+            if st.button("Use pasted table", key="grp_paste_btn") and p.strip():
+                st.session_state.grp_base = parse_grouped_text(p)
+                st.session_state.pop("grp_editor", None)
+        base = st.session_state.get("grp_base", SAMPLE_GROUPED)
+        t = st.data_editor(base, num_rows="dynamic", key="grp_editor", **WIDE,
+                           column_config={"Lower": st.column_config.NumberColumn("Lower limit"),
+                                          "Upper": st.column_config.NumberColumn("Upper limit"),
+                                          "f": st.column_config.NumberColumn("Frequency f", min_value=0)})
+        t = t.dropna()
+        err = check_classes(t)
+        if err:
+            st.warning(err)
+            return None
+        return {"kind": "grouped", "classes": t[["Lower", "Upper", "f"]].astype(float).values.tolist(), "label": "Grouped data"}
+    # photo / scan / pdf
+    st.caption("Upload a photo, a scanned page or a PDF that shows a table. The AI reads it, then **you check and correct** "
+               "the numbers before any calculation.")
+    files = st.file_uploader("Photo, scan or PDF", type=["png", "jpg", "jpeg", "webp", "pdf"], accept_multiple_files=True,
+                             key="scan_files")
+    cam = st.camera_input("…or take a photo", key="scan_cam") if st.toggle("Use camera", key="scan_cam_on") else None
+    pick = list(files or []) + ([cam] if cam is not None else [])
+    if pick and st.button("🔍 Read the table", type="primary", key="scan_go") and need_ai():
+        with st.spinner("Reading the table…"):
+            try:
+                t = extract_table_from_files(pick)
+                st.session_state.scan_table = {"kind": t.get("kind", "grouped"), "title": t.get("title", ""),
+                                               **scan_to_frames(t), "text": t.get("source_text", "")}
+                for k in ("scan_grp_editor", "scan_freq_editor", "scan_ds_editor", "scan_raw"):
+                    st.session_state.pop(k, None)
+            except Exception as e:
+                st.error(ai_error(e))
+    sc = st.session_state.get("scan_table")
+    if not sc:
+        st.info("Upload a picture or PDF of the table, then press **Read the table**.")
+        return None
+    kinds = {"grouped": "Grouped data (classes)", "freq": "Frequency table (x, f)", "raw": "Raw data (list)", "dataset": "Dataset (columns)"}
+    avail = [k for k in kinds if (k == "raw" and sc["raw"]) or (k == "dataset" and sc["dataset"] is not None)
+             or (k in ("grouped", "freq") and len(sc[k]))] or ["grouped"]
+    kind = st.selectbox("The table is…", avail, index=avail.index(sc["kind"]) if sc["kind"] in avail else 0,
+                        format_func=kinds.get, key="scan_kind")
+    st.success(f"Read: **{sc.get('title') or 'table'}**. Check every number against your picture and correct it below.")
+    with st.expander("Text the AI read"):
+        st.text(sc.get("text", "")[:3000])
+    if kind == "grouped":
+        t = st.data_editor(sc["grouped"], num_rows="dynamic", key="scan_grp_editor", **WIDE).dropna()
+        err = check_classes(t)
+        if err:
+            st.warning(err)
+            return None
+        return {"kind": "grouped", "classes": t[["Lower", "Upper", "f"]].astype(float).values.tolist(), "label": sc.get("title") or "Scanned table"}
+    if kind == "freq":
+        t = st.data_editor(sc["freq"], num_rows="dynamic", key="scan_freq_editor", **WIDE).dropna()
+        if len(t) < 2:
+            return None
+        return {"kind": "freq", "x": t["x"].astype(float).tolist(), "f": t["f"].astype(float).tolist(), "label": sc.get("title") or "Scanned table"}
+    if kind == "raw":
+        vals = parse_raw_values(st.text_area("Values", sc["raw"], key="scan_raw"))
+        return {"kind": "raw", "values": vals, "label": sc.get("title") or "Scanned data"} if len(vals) >= 2 else None
+    d = st.data_editor(sc["dataset"], num_rows="dynamic", key="scan_ds_editor", **WIDE)
+    return {"kind": "df", "df": d, "label": sc.get("title") or "Scanned dataset"}
+
+
+def check_classes(t: pd.DataFrame) -> str:
+    if len(t) < 2:
+        return "Enter at least two classes."
+    if (t["Upper"] <= t["Lower"]).any():
+        return "Each class needs Upper > Lower."
+    if (t["f"] < 0).any() or t["f"].sum() <= 0:
+        return "Frequencies must be 0 or more (and not all 0)."
+    lo = t["Lower"].tolist()
+    if lo != sorted(lo):
+        return "Put the classes in increasing order."
+    up = t["Upper"].tolist()
+    if any(up[i] > lo[i + 1] + 1e-9 for i in range(len(lo) - 1)):
+        return "Classes overlap: each class must start at or after the end of the previous one."
+    return ""
+
+
+# ---------- the calculations ----------------------------------------------------------------------------------------
+def _S(name, group, formula, work, value, meaning, extra=None, vars=None):
+    return {"name": name, "group": group, "formula": formula, "work": work, "value": value, "meaning": meaning,
+            "extra": extra or "", "vars": vars or []}
+
+
+# ---- "Where:" — what every symbol in a formula means, with the value used ------------------------------------------
+# (symbol, meaning, key in ctx for its value or None, which data: "raw" | "freq" | "grouped" | "ungrouped" | None = all)
+VAR_GLOSS = {
+    "Arithmetic mean": [(r"\bar{x}", "the arithmetic mean (average)", "mean", None),
+                        (r"\sum x", "the sum of all the values", "sfx", "raw"),
+                        ("n", "the number of values", "n", "raw"),
+                        ("x", "each value", None, "freq"), ("x", "the midpoint of each class = (lower + upper) ÷ 2", None, "grouped"),
+                        ("f", "the frequency of each value (how many times it occurs)", None, "freq"),
+                        ("f", "the frequency of each class", None, "grouped"),
+                        (r"\sum fx", "the sum of f × x over all rows (from the working table)", "sfx", "freq"),
+                        (r"\sum fx", "the sum of f × x over all classes (from the working table)", "sfx", "grouped"),
+                        (r"\sum f = n", "the total frequency (number of values)", "n", "freq"),
+                        (r"\sum f = n", "the total frequency (number of values)", "n", "grouped")],
+    "Median": [(r"\tilde{x}", "the median: the middle value of the ordered data", "median", None)],
+    "Mode": [("\\text{Mode}", "the value that occurs most often", "mode", "ungrouped")],
+    "Geometric mean": [("G", "the geometric mean", "gm", None), (r"\log x", "the common logarithm (base 10) of each value x", None, None),
+                       (r"\sum f\log x", "the sum of f × log x over all rows", "slog", None), (r"\sum f", "the total frequency n", "n", None),
+                       ("\\text{antilog}", "the inverse of log: antilog(y) = 10^y", None, None)],
+    "Harmonic mean": [("H", "the harmonic mean", "hm", None), (r"\frac{f}{x}", "frequency divided by the value, for each row", None, None),
+                      (r"\sum \frac{f}{x}", "the sum of f ÷ x over all rows", "srec", None), (r"\sum f", "the total frequency n", "n", None)],
+    "Mid-range": [("x_{min}", "the smallest value", "min", None), ("x_{max}", "the largest value", "max", None)],
+    "Empirical relation (check)": [(r"\tilde{x}", "the median", "median", None), (r"\bar{x}", "the mean", "mean", None)],
+    "Range": [("R", "the range", "range", None), ("x_{max}", "the largest value", "max", "ungrouped"), ("x_{min}", "the smallest value", "min", "ungrouped"),
+              ("\\text{upper boundary}", "the upper class boundary of the last class", "max", "grouped"),
+              ("\\text{lower boundary}", "the lower class boundary of the first class", "min", "grouped")],
+    "Coefficient of range": [("x_{max}", "the largest value (upper boundary for grouped data)", "max", None),
+                             ("x_{min}", "the smallest value (lower boundary for grouped data)", "min", None)],
+    "Interquartile range": [("IQR", "the interquartile range", "iqr", None), ("Q_1", "the first (lower) quartile", "q1", None),
+                            ("Q_3", "the third (upper) quartile", "q3", None)],
+    "Quartile deviation": [("Q.D.", "the quartile deviation (semi-interquartile range)", "qd", None),
+                           ("Q_1", "the first quartile", "q1", None), ("Q_3", "the third quartile", "q3", None)],
+    "Coefficient of Q.D.": [("Q_1", "the first quartile", "q1", None), ("Q_3", "the third quartile", "q3", None)],
+    "Mean deviation about the mean": [("M.D.", "the mean deviation", "md", None), (r"\bar{x}", "the mean", "mean", None),
+                                      (r"|x-\bar{x}|", "the distance of each value (or midpoint) from the mean, ignoring the sign", None, None),
+                                      (r"\sum f|x-\bar{x}|", "the sum of f × |x − x̄| (from the working table)", "smd", None),
+                                      (r"\sum f", "the total frequency n", "n", None)],
+    "Mean deviation about the median": [(r"\tilde{x}", "the median", "median", None),
+                                        (r"|x-\tilde{x}|", "the distance of each value from the median, ignoring the sign", None, None),
+                                        (r"\sum f|x-\tilde{x}|", "the sum of f × |x − x̃|", "smd2", None), (r"\sum f", "the total frequency n", "n", None)],
+    "Coefficient of M.D.": [("M.D.(\\bar{x})", "the mean deviation about the mean", "md", None), (r"\bar{x}", "the mean", "mean", None)],
+    "Variance (population)": [(r"\sigma^2", "the population variance", "var", None),
+                              (r"\sum fx^2", "the sum of f × x² (from the working table)", "sfx2", None),
+                              (r"\sum fx", "the sum of f × x", "sfx", None), (r"\sum f", "the total frequency n", "n", None)],
+    "Standard deviation (population)": [(r"\sigma", "the population standard deviation", "sd", None), (r"\sigma^2", "the population variance", "var", None)],
+    "Variance (sample)": [("s^2", "the sample variance", "var_s", None),
+                          (r"\sum f(x-\bar{x})^2", "the sum of f × (x − x̄)² (from the working table)", "ss", None),
+                          ("n-1", "the number of values minus 1 (degrees of freedom)", "n1", None)],
+    "Standard deviation (sample)": [("s", "the sample standard deviation", "s", None), ("s^2", "the sample variance", "var_s", None)],
+    "Standard error of the mean": [("SE", "the standard error of the mean", "se", None), ("s", "the sample standard deviation", "s", None),
+                                   ("n", "the number of values", "n", None)],
+    "Coefficient of variation": [("C.V.", "the coefficient of variation, in %", "cv", None), (r"\sigma", "the standard deviation", "sd", None),
+                                 (r"\bar{x}", "the mean", "mean", None)],
+    "Central moments m₂, m₃, m₄": [("m_r", "the r-th central moment: the average of (x − x̄)^r", None, None),
+                                   ("r", "the order of the moment (2, 3 or 4)", None, None), ("m_2", "the 2nd moment = the variance σ²", "m2", None),
+                                   ("m_3", "the 3rd moment (sign shows the direction of skew)", "m3", None),
+                                   ("m_4", "the 4th moment (size shows how peaked)", "m4", None)],
+    "Pearson's 1st coefficient of skewness": [("Sk_1", "Pearson's first coefficient of skewness", "sk1", None), (r"\bar{x}", "the mean", "mean", None),
+                                              ("\\text{Mode}", "the mode", "mode", None), (r"\sigma", "the standard deviation", "sd", None)],
+    "Pearson's 2nd coefficient of skewness": [("Sk_2", "Pearson's second coefficient of skewness", "sk2", None), (r"\bar{x}", "the mean", "mean", None),
+                                              (r"\tilde{x}", "the median", "median", None), (r"\sigma", "the standard deviation", "sd", None)],
+    "Bowley's (quartile) coefficient of skewness": [("Sk_B", "Bowley's coefficient of skewness", "skb", None), ("Q_1", "the first quartile", "q1", None),
+                                                    ("Q_2", "the second quartile = the median", "q2", None), ("Q_3", "the third quartile", "q3", None)],
+    "Moment coefficient of skewness": [(r"\beta_1", "the moment coefficient of skewness (always ≥ 0)", "b1", None),
+                                       (r"\gamma_1", "the signed skewness: + right tail, − left tail", "g1", None),
+                                       ("m_2", "the 2nd central moment", "m2", None), ("m_3", "the 3rd central moment", "m3", None)],
+    "Moment coefficient of kurtosis": [(r"\beta_2", "the moment coefficient of kurtosis (normal curve = 3)", "b2", None),
+                                       (r"\gamma_2", "the excess kurtosis = β₂ − 3 (normal curve = 0)", "g2", None),
+                                       ("m_4", "the 4th central moment", "m4", None), ("m_2", "the 2nd central moment", "m2", None)],
+    "Percentile coefficient of kurtosis": [("K", "the percentile coefficient of kurtosis (normal ≈ 0.263)", "kp", None),
+                                           ("Q.D.", "the quartile deviation", "qd", None), ("P_{90}", "the 90th percentile", "p90", None),
+                                           ("P_{10}", "the 10th percentile", "p10", None)],
+    "Outlier fences (1.5 × IQR rule)": [("Q_1", "the first quartile", "q1", None), ("Q_3", "the third quartile", "q3", None),
+                                        ("IQR", "the interquartile range Q₃ − Q₁", "iqr", None),
+                                        ("1.5", "the usual multiplier: values beyond the fences are called outliers", None, None)],
+    "Five-number summary": [("x_{min}", "the smallest value", "min", None), ("Q_1", "the first quartile", "q1", None),
+                            (r"\tilde{x}", "the median", "median", None), ("Q_3", "the third quartile", "q3", None),
+                            ("x_{max}", "the largest value", "max", None)],
+}
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def _kind_ok(tag, data_kind):
+    return tag is None or tag == data_kind or (tag == "ungrouped" and data_kind in ("raw", "freq"))
+
+
+def attach_vars(S: list, ctx: dict, data_kind: str) -> None:
+    """Fill each step's 'vars' (if not set already) from VAR_GLOSS, with the values used."""
+    for s in S:
+        if s.get("vars"):
+            continue
+        out = []
+        for sym, meaning, key, tag in VAR_GLOSS.get(s["name"], []):
+            if not _kind_ok(tag, data_kind):
+                continue
+            v = ctx.get(key) if key else None
+            out.append((sym, meaning, None if v is None or (isinstance(v, float) and not np.isfinite(v)) else v))
+        s["vars"] = out
+
+
+def vars_markdown(vs: list) -> str:
+    return "\n".join(f"- ${sym}$ = {meaning}" + (f" = **{_f(v)}**" if v is not None else "") for sym, meaning, v in vs)
+
+
+def _skew_words(sk):
+    if sk is None or not np.isfinite(sk):
+        return ""
+    if abs(sk) < 0.1:
+        return "the data are (almost) symmetric"
+    if sk > 0:
+        return "positively skewed: a long tail to the right (a few large values pull the mean up)"
+    return "negatively skewed: a long tail to the left (a few small values pull the mean down)"
+
+
+def _kurt_words(b2):
+    if b2 is None or not np.isfinite(b2):
+        return ""
+    if abs(b2 - 3) < 0.25:
+        return "mesokurtic (about as peaked as a normal curve)"
+    return "leptokurtic (more peaked, heavier tails than normal)" if b2 > 3 else "platykurtic (flatter than a normal curve)"
+
+
+def ungrouped_stats(x: list, f: list | None = None) -> dict:
+    """Raw data (f=None) or a discrete frequency table. Returns table, steps and key values."""
+    raw = f is None
+    x = np.asarray(x, float)
+    f = np.ones_like(x) if raw else np.asarray(f, float)
+    if raw:
+        xs = np.sort(x)
+        ux, uf = np.unique(xs, return_counts=True)
     else:
-        st.info("Using a sample dataset (study hours vs marks). Upload your own CSV to replace it.")
-        df = sample_data()
-    st.dataframe(df.head(50), **WIDE)
+        order = np.argsort(x)
+        ux, uf = x[order], f[order]
+        keep = uf > 0
+        ux, uf = ux[keep], uf[keep]
+        xs = np.repeat(ux, uf.astype(int))
+    n = float(uf.sum())
+    S = []
+    # ---- table
+    cf = np.cumsum(uf)
+    mean = float((ux * uf).sum() / n)
+    tab = pd.DataFrame({"x": ux, "f": uf, "fx": ux * uf, "fx²": ux ** 2 * uf, "cf": cf,
+                        "|x − x̄|": np.abs(ux - mean), "f|x − x̄|": uf * np.abs(ux - mean),
+                        "f(x − x̄)²": uf * (ux - mean) ** 2, "f(x − x̄)³": uf * (ux - mean) ** 3, "f(x − x̄)⁴": uf * (ux - mean) ** 4})
+    sx = sfx = float((ux * uf).sum())
+    G = "Central tendency"
+    if raw:
+        S.append(_S("Arithmetic mean", G, r"\bar{x}=\frac{\sum x}{n}", rf"\bar{{x}}=\frac{{{_f(sx)}}}{{{_f(n)}}}", mean,
+                    f"On average, a value is {_f(mean)}."))
+    else:
+        S.append(_S("Arithmetic mean", G, r"\bar{x}=\frac{\sum fx}{\sum f}", rf"\bar{{x}}=\frac{{{_f(sfx)}}}{{{_f(n)}}}", mean,
+                    f"On average, a value is {_f(mean)}."))
+
+    def pos_value(p):  # value at position p (1-based) with interpolation, (n+1) method
+        p = min(max(p, 1.0), n)
+        lo = int(np.floor(p))
+        frac = p - lo
+        a = xs[lo - 1]
+        b = xs[min(lo, len(xs) - 1)]
+        return a + frac * (b - a), lo, frac, a, b
+
+    loc_vars = {}
+
+    def locate(k, m, label, sym):
+        p = k * (n + 1) / m
+        v, lo, frac, a, b = pos_value(p)
+        loc_vars[(k, m)] = [(sym, f"the required {'median' if m == 2 else {4: 'quartile', 10: 'decile', 100: 'percentile'}[m]}", v),
+                            ("n", "the number of values", n),
+                            (rf"\frac{{{'n+1' if k == 1 else f'{k}(n+1)'}}}{{{m}}}", "the position of the item in the ordered data", p)] + \
+            ([(rf"x_{{({lo})}}", f"the {_ordinal(lo)} value in order", a), (rf"x_{{({lo + 1})}}", f"the {_ordinal(lo + 1)} value in order", b)]
+             if 1 < p < n and frac > 1e-12 else [])
+        if frac < 1e-12 or p <= 1 or p >= n:
+            work = rf"{sym}=\text{{value of the }}{_f(p)}^{{th}}\text{{ item}}={_f(v)}"
+        else:
+            work = (rf"{sym}=\text{{value of the }}{_f(p)}^{{th}}\text{{ item}}=x_{{({lo})}}+{_f(frac)}"
+                    rf"\,(x_{{({lo + 1})}}-x_{{({lo})}})={_f(a)}+{_f(frac)}({_f(b)}-{_f(a)})={_f(v)}")
+        return v, work
+
+    med, med_work = locate(1, 2, "Median", r"\tilde{x}")
+    S.append(_S("Median", G, r"\tilde{x}=\text{value of the }\left(\frac{n+1}{2}\right)^{th}\text{ item (data in order)}",
+                med_work, med, f"Half of the values are at or below {_f(med)} and half are at or above it."))
+    top = uf.max()
+    modes = ux[uf == top]
+    if top == uf.min() and len(ux) > 1:
+        S.append(_S("Mode", G, r"\text{Mode = the most frequent value}", r"\text{every value occurs equally often}", None,
+                    "There is no mode: no value repeats more than the others."))
+        mode = None
+    else:
+        mode = float(modes[0]) if len(modes) == 1 else None
+        txt = ", ".join(_f(m) for m in modes)
+        S.append(_S("Mode", G, r"\text{Mode = the value with the highest frequency}",
+                    rf"\text{{highest frequency}}={_f(top)}\ \Rightarrow\ \text{{Mode}}={txt}", mode if mode is not None else float(modes[0]),
+                    f"{txt} occur{'s' if len(modes) == 1 else ''} most often ({_f(top)} times)." +
+                    ("" if len(modes) == 1 else f" The data are {'bimodal' if len(modes) == 2 else 'multimodal'}.")))
+    if (ux > 0).all():
+        slog = float((uf * np.log10(ux)).sum())
+        gm = float(10 ** (slog / n))
+        S.append(_S("Geometric mean", G, r"G=\text{antilog}\left(\frac{\sum f\log x}{\sum f}\right)",
+                    rf"G=\text{{antilog}}\left(\frac{{{_f(slog)}}}{{{_f(n)}}}\right)=\text{{antilog}}({_f(slog / n)})", gm,
+                    "Used for rates and ratios (growth, percentages). G ≤ x̄ always."))
+        srec = float((uf / ux).sum())
+        hm = n / srec
+        S.append(_S("Harmonic mean", G, r"H=\frac{\sum f}{\sum \frac{f}{x}}", rf"H=\frac{{{_f(n)}}}{{{_f(srec)}}}", hm,
+                    "Used for averaging speeds and rates per unit. H ≤ G ≤ x̄."))
+    S.append(_S("Mid-range", G, r"\text{Mid-range}=\frac{x_{min}+x_{max}}{2}", rf"=\frac{{{_f(ux[0])}+{_f(ux[-1])}}}{{2}}",
+                (ux[0] + ux[-1]) / 2, "The point half-way between the smallest and largest values."))
+    # ---- position
+    G = "Quartiles, deciles, percentiles"
+    q = {}
+    for k, sym in ((1, "Q_1"), (2, "Q_2"), (3, "Q_3")):
+        q[k], w = locate(k, 4, f"Q{k}", sym)
+        S.append(_S(f"Quartile Q{k}", G, rf"{sym}=\text{{value of the }}\left(\frac{{{k}(n+1)}}{{4}}\right)^{{th}}\text{{ item}}", w, q[k],
+                    f"{25 * k}% of the values are at or below {_f(q[k])}."))
+    dec = {k: locate(k, 10, f"D{k}", f"D_{{{k}}}") for k in range(1, 10)}
+    pct = {k: locate(k, 100, f"P{k}", f"P_{{{k}}}") for k in (10, 25, 50, 75, 90)}
+    for k in (1, 5, 9):
+        S.append(_S(f"Decile D{k}", G, rf"D_{{{k}}}=\text{{value of the }}\left(\frac{{{k}(n+1)}}{{10}}\right)^{{th}}\text{{ item}}",
+                    dec[k][1], dec[k][0], f"{10 * k}% of the values are at or below {_f(dec[k][0])}."))
+    for k in (10, 90):
+        S.append(_S(f"Percentile P{k}", G, rf"P_{{{k}}}=\text{{value of the }}\left(\frac{{{k}(n+1)}}{{100}}\right)^{{th}}\text{{ item}}",
+                    pct[k][1], pct[k][0], f"{k}% of the values are at or below {_f(pct[k][0])}."))
+    extra_ctx = {"sfx": sfx, "n": n, "data_kind": "raw" if raw else "freq", "loc_vars": loc_vars}
+    if (ux > 0).all():
+        extra_ctx.update({"slog": slog, "gm": gm, "srec": srec, "hm": hm})
+    return _dispersion_shape(S, "ungrouped", n, mean, med, mode, q, pct[10][0], pct[90][0], ux, uf, tab, extra_ctx=extra_ctx,
+                             xmin=float(ux[0]), xmax=float(ux[-1]), locate=lambda k, m: locate(k, m, "", f"P_{{{k}}}"),
+                             raw=raw, xs=xs)
+
+
+def _dispersion_shape(S, kind, n, mean, med, mode, q, p10, p90, mid, ff, tab, xmin, xmax, locate, raw=False, xs=None, h=None,
+                      extra_ctx=None):
+    """Dispersion + shape measures shared by ungrouped (mid = values) and grouped (mid = class mid-points) data."""
+    G = "Dispersion (spread)"
+    rng = xmax - xmin
+    S.append(_S("Range", G, r"R=x_{max}-x_{min}" if kind == "ungrouped" else r"R=\text{upper boundary of last class}-\text{lower boundary of first class}",
+                rf"R={_f(xmax)}-{_f(xmin)}", rng, "The total spread from the smallest to the largest value."))
+    if xmax + xmin:
+        S.append(_S("Coefficient of range", G, r"\frac{x_{max}-x_{min}}{x_{max}+x_{min}}",
+                    rf"=\frac{{{_f(xmax)}-{_f(xmin)}}}{{{_f(xmax)}+{_f(xmin)}}}", rng / (xmax + xmin),
+                    "Range without units, used to compare the spread of two data sets."))
+    iqr = q[3] - q[1]
+    S.append(_S("Interquartile range", G, r"IQR=Q_3-Q_1", rf"IQR={_f(q[3])}-{_f(q[1])}", iqr,
+                "The middle 50% of the data lies in a band this wide. Outliers do not affect it."))
+    qd = iqr / 2
+    S.append(_S("Quartile deviation", G, r"Q.D.=\frac{Q_3-Q_1}{2}", rf"Q.D.=\frac{{{_f(q[3])}-{_f(q[1])}}}{{2}}", qd,
+                "Half of the IQR (also called the semi-interquartile range)."))
+    if q[3] + q[1]:
+        S.append(_S("Coefficient of Q.D.", G, r"\frac{Q_3-Q_1}{Q_3+Q_1}", rf"=\frac{{{_f(q[3])}-{_f(q[1])}}}{{{_f(q[3])}+{_f(q[1])}}}",
+                    (q[3] - q[1]) / (q[3] + q[1]), "Unit-free version of the quartile deviation."))
+    smd = float((ff * np.abs(mid - mean)).sum())
+    md = smd / n
+    S.append(_S("Mean deviation about the mean", G, r"M.D.(\bar{x})=\frac{\sum f\,|x-\bar{x}|}{\sum f}",
+                rf"M.D.=\frac{{{_f(smd)}}}{{{_f(n)}}}", md, f"On average, a value is {_f(md)} away from the mean."))
+    smd2 = float((ff * np.abs(mid - med)).sum())
+    S.append(_S("Mean deviation about the median", G, r"M.D.(\tilde{x})=\frac{\sum f\,|x-\tilde{x}|}{\sum f}",
+                rf"M.D.=\frac{{{_f(smd2)}}}{{{_f(n)}}}", smd2 / n, "Average distance from the median (it is the smallest possible M.D.)."))
+    if mean:
+        S.append(_S("Coefficient of M.D.", G, r"\frac{M.D.(\bar{x})}{\bar{x}}", rf"=\frac{{{_f(md)}}}{{{_f(mean)}}}", md / mean,
+                    "Mean deviation compared with the mean (no units)."))
+    sfx2 = float((ff * mid ** 2).sum())
+    sfx = float((ff * mid).sum())
+    var_p = sfx2 / n - (sfx / n) ** 2
+    ss = float((ff * (mid - mean) ** 2).sum())
+    S.append(_S("Variance (population)", G, r"\sigma^2=\frac{\sum f x^2}{\sum f}-\left(\frac{\sum f x}{\sum f}\right)^2",
+                rf"\sigma^2=\frac{{{_f(sfx2)}}}{{{_f(n)}}}-\left(\frac{{{_f(sfx)}}}{{{_f(n)}}}\right)^2", var_p,
+                "Average squared distance from the mean (use when the data are the whole population)."))
+    sd_p = np.sqrt(max(var_p, 0))
+    S.append(_S("Standard deviation (population)", G, r"\sigma=\sqrt{\sigma^2}", rf"\sigma=\sqrt{{{_f(var_p)}}}", sd_p,
+                f"A typical value is about {_f(sd_p)} away from the mean."))
+    if n > 1:
+        var_s = ss / (n - 1)
+        S.append(_S("Variance (sample)", G, r"s^2=\frac{\sum f(x-\bar{x})^2}{n-1}", rf"s^2=\frac{{{_f(ss)}}}{{{_f(n)}-1}}", var_s,
+                    "Use this when the data are a sample from a bigger population (divide by n − 1)."))
+        sd_s = np.sqrt(var_s)
+        S.append(_S("Standard deviation (sample)", G, r"s=\sqrt{s^2}", rf"s=\sqrt{{{_f(var_s)}}}", sd_s,
+                    "The sample standard deviation (what calculators show as s or σₙ₋₁)."))
+        S.append(_S("Standard error of the mean", G, r"SE=\frac{s}{\sqrt{n}}", rf"SE=\frac{{{_f(sd_s)}}}{{\sqrt{{{_f(n)}}}}}",
+                    sd_s / np.sqrt(n), "How much the sample mean would vary from sample to sample."))
+    else:
+        sd_s = sd_p
+    if mean:
+        cv = sd_p / mean * 100
+        S.append(_S("Coefficient of variation", G, r"C.V.=\frac{\sigma}{\bar{x}}\times 100\%",
+                    rf"C.V.=\frac{{{_f(sd_p)}}}{{{_f(mean)}}}\times 100", cv,
+                    f"The spread is {_f(cv, 2)}% of the mean. Smaller C.V. = more consistent data.", extra="%"))
+    # ---- shape
+    G = "Shape: skewness and kurtosis"
+    m2 = ss / n
+    m3 = float((ff * (mid - mean) ** 3).sum()) / n
+    m4 = float((ff * (mid - mean) ** 4).sum()) / n
+    S.append(_S("Central moments m₂, m₃, m₄", G, r"m_r=\frac{\sum f(x-\bar{x})^r}{\sum f}",
+                rf"m_2={_f(m2)},\quad m_3={_f(m3)},\quad m_4={_f(m4)}", m2,
+                "Moments describe the shape: m₂ is the variance, m₃ measures lop-sidedness, m₄ peakedness.", extra="moments"))
+    if mode is not None and sd_p:
+        sk1 = (mean - mode) / sd_p
+        S.append(_S("Pearson's 1st coefficient of skewness", G, r"Sk_1=\frac{\bar{x}-\text{Mode}}{\sigma}",
+                    rf"Sk_1=\frac{{{_f(mean)}-{_f(mode)}}}{{{_f(sd_p)}}}", sk1, f"Sk₁ = {_f(sk1, 3)}: {_skew_words(sk1)}."))
+    if sd_p:
+        sk2 = 3 * (mean - med) / sd_p
+        S.append(_S("Pearson's 2nd coefficient of skewness", G, r"Sk_2=\frac{3(\bar{x}-\tilde{x})}{\sigma}",
+                    rf"Sk_2=\frac{{3({_f(mean)}-{_f(med)})}}{{{_f(sd_p)}}}", sk2, f"Sk₂ = {_f(sk2, 3)}: {_skew_words(sk2)}."))
+    if iqr:
+        skb = (q[3] + q[1] - 2 * q[2]) / iqr
+        S.append(_S("Bowley's (quartile) coefficient of skewness", G, r"Sk_B=\frac{Q_3+Q_1-2Q_2}{Q_3-Q_1}",
+                    rf"Sk_B=\frac{{{_f(q[3])}+{_f(q[1])}-2({_f(q[2])})}}{{{_f(q[3])}-{_f(q[1])}}}", skb,
+                    f"Sk_B = {_f(skb, 3)} (between −1 and 1): {_skew_words(skb)}."))
+    if m2 > 0:
+        b1 = m3 ** 2 / m2 ** 3
+        g1 = m3 / m2 ** 1.5
+        S.append(_S("Moment coefficient of skewness", G, r"\beta_1=\frac{m_3^2}{m_2^3},\qquad \gamma_1=\frac{m_3}{m_2^{3/2}}",
+                    rf"\beta_1=\frac{{({_f(m3)})^2}}{{({_f(m2)})^3}}={_f(b1)},\qquad \gamma_1=\frac{{{_f(m3)}}}{{({_f(m2)})^{{3/2}}}}", g1,
+                    f"γ₁ = {_f(g1, 3)}: {_skew_words(g1)}."))
+        b2 = m4 / m2 ** 2
+        S.append(_S("Moment coefficient of kurtosis", G, r"\beta_2=\frac{m_4}{m_2^2},\qquad \gamma_2=\beta_2-3",
+                    rf"\beta_2=\frac{{{_f(m4)}}}{{({_f(m2)})^2}}", b2,
+                    f"β₂ = {_f(b2, 3)} (normal curve = 3): {_kurt_words(b2)}. Excess kurtosis γ₂ = {_f(b2 - 3, 3)}."))
+    if p90 != p10:
+        kp = qd / (p90 - p10)
+        S.append(_S("Percentile coefficient of kurtosis", G, r"K=\frac{Q.D.}{P_{90}-P_{10}}",
+                    rf"K=\frac{{{_f(qd)}}}{{{_f(p90)}-{_f(p10)}}}", kp,
+                    f"K = {_f(kp, 3)} (normal curve ≈ 0.263): " + ("more peaked than normal." if kp > 0.263 else "flatter than normal.")))
+    # ---- outliers & five-number summary
+    lo_f, hi_f = q[1] - 1.5 * iqr, q[3] + 1.5 * iqr
+    G = "Five-number summary and outliers"
+    if kind == "ungrouped":
+        outl = [v for v in np.unique(xs) if v < lo_f or v > hi_f]
+        S.append(_S("Outlier fences (1.5 × IQR rule)", G, r"Q_1-1.5\,IQR\ \text{ and }\ Q_3+1.5\,IQR",
+                    rf"{_f(q[1])}-1.5({_f(iqr)})={_f(lo_f)},\quad {_f(q[3])}+1.5({_f(iqr)})={_f(hi_f)}", len(outl),
+                    ("Outliers: " + ", ".join(_f(v) for v in outl)) if outl else "No outliers: every value is inside the fences.",
+                    extra="count"))
+    five = {"Minimum": xmin, "Q1": q[1], "Median": q[2], "Q3": q[3], "Maximum": xmax}
+    S.append(_S("Five-number summary", G, r"\{x_{min},\ Q_1,\ \tilde{x},\ Q_3,\ x_{max}\}",
+                r"\{" + r",\ ".join(_f(v) for v in five.values()) + r"\}", None, "These five numbers draw the box plot.", extra="five"))
+    ec = extra_ctx or {}
+    ctx = {"n": n, "mean": mean, "median": med, "mode": mode, "min": xmin, "max": xmax, "range": rng, "iqr": iqr, "qd": qd,
+           "q1": q[1], "q2": q[2], "q3": q[3], "md": md, "smd": smd, "smd2": smd2, "sfx2": sfx2, "sfx": sfx, "var": var_p,
+           "sd": sd_p, "ss": ss, "n1": n - 1, "m2": m2, "m3": m3, "m4": m4, "p10": p10, "p90": p90, **ec}
+    if n > 1:
+        ctx.update({"var_s": ss / (n - 1), "s": sd_s, "se": sd_s / np.sqrt(n)})
+    if mean:
+        ctx["cv"] = sd_p / mean * 100
+    for k_, v_ in (("sk1", "sk1"), ("sk2", "sk2"), ("skb", "skb"), ("b1", "b1"), ("g1", "g1"), ("b2", "b2"), ("kp", "kp")):
+        if v_ in locals():
+            ctx[k_] = locals()[v_]
+    if "b2" in ctx:
+        ctx["g2"] = ctx["b2"] - 3
+    lv = ec.get("loc_vars", {})
+    for s_ in S:
+        mt = re.match(r"(Median|Quartile Q|Decile D|Percentile P)(\d*)$", s_["name"])
+        if mt and not s_["vars"]:
+            kk_ = int(mt.group(2) or 1)
+            m_ = {"Median": 2, "Quartile Q": 4, "Decile D": 10, "Percentile P": 100}[mt.group(1)]
+            s_["vars"] = lv.get((kk_, m_), [])
+    attach_vars(S, ctx, ec.get("data_kind", "grouped" if kind == "grouped" else "raw"))
+    key = {"n": n, "mean": mean, "median": med, "mode": mode, "sd": sd_p, "s": sd_s, "var": var_p, "q": q, "iqr": iqr,
+           "min": xmin, "max": xmax, "fences": (lo_f, hi_f), "p10": p10, "p90": p90}
+    return {"kind": kind, "raw": raw, "table": tab, "steps": S, "key": key, "locate": locate, "xs": xs, "h": h, "loc_vars": lv}
+
+
+def grouped_stats(classes: list) -> dict:
+    cl = np.asarray(classes, float)
+    lo, up, f = cl[:, 0], cl[:, 1], cl[:, 2]
+    k = len(cl)
+    # class boundaries (works for 10-19, 20-29 style): half the gap between classes
+    gaps = [lo[i + 1] - up[i] for i in range(k - 1)]
+    g = max(gaps) if gaps and max(gaps) > 0 else 0.0
+    lb, ub = lo - g / 2, up + g / 2
+    h = ub - lb
+    x = (lo + up) / 2
+    n = float(f.sum())
+    cf = np.cumsum(f)
+    mean = float((f * x).sum() / n)
+    S = []
+    labels = [f"{_f(a)} – {_f(b)}" for a, b in zip(lo, up)]
+    tab = pd.DataFrame({"Class": labels, "Boundaries": [f"{_f(a)} – {_f(b)}" for a, b in zip(lb, ub)], "f": f,
+                        "Mid-point x": x, "fx": f * x, "fx²": f * x ** 2, "cf": cf, "|x − x̄|": np.abs(x - mean),
+                        "f|x − x̄|": f * np.abs(x - mean), "f(x − x̄)²": f * (x - mean) ** 2,
+                        "f(x − x̄)³": f * (x - mean) ** 3, "f(x − x̄)⁴": f * (x - mean) ** 4})
+    G = "Central tendency"
+    sfx = float((f * x).sum())
+    S.append(_S("Arithmetic mean", G, r"\bar{x}=\frac{\sum fx}{\sum f}\quad(x=\text{class midpoint})",
+                rf"\bar{{x}}=\frac{{{_f(sfx)}}}{{{_f(n)}}}", mean, f"On average, a value is about {_f(mean)}."))
+
+    loc_vars = {}
+
+    def locate(kk, m, name="", sym=None):
+        target = kk * n / m
+        i = int(np.searchsorted(cf, target - 1e-12))
+        i = min(i, k - 1)
+        C = cf[i - 1] if i > 0 else 0.0
+        L, fi, hi = lb[i], f[i], h[i]
+        v = L + (target - C) / fi * hi if fi else L
+        sym = sym or name
+        what = "median" if m == 2 else {4: "quartile", 10: "decile", 100: "percentile"}[m]
+        loc_vars[(kk, m)] = [(sym, f"the required {what}", v),
+                             ("L", f"the lower class boundary of the {what} class ({_f(lb[i])} to {_f(ub[i])})", L),
+                             ("n", "the total frequency Σf", n),
+                             (rf"\frac{{{'' if kk == 1 else kk}n}}{{{m}}}", f"the position of the {what} (tells us which class it is in)", target),
+                             ("C", f"the cumulative frequency of the class before the {what} class", C),
+                             ("f", f"the frequency of the {what} class", fi), ("h", f"the width of the {what} class", hi)]
+        lead = rf"\frac{{{'' if kk == 1 else kk}n}}{{{m}}}"
+        work = (rf"{lead}=\frac{{{_f(kk * n)}}}{{{m}}}={_f(target)}\ \Rightarrow\ \text{{class }}{_f(lb[i])}\text{{ to }}{_f(ub[i])};\quad "
+                rf"{sym}={_f(L)}+\frac{{{_f(target)}-{_f(C)}}}{{{_f(fi)}}}\times {_f(hi)}")
+        return v, work
+
+    med, w = locate(1, 2, sym=r"\tilde{x}")
+    S.append(_S("Median", G, r"\tilde{x}=L+\frac{\frac{n}{2}-C}{f}\times h", w, med,
+                f"Half of the values are below about {_f(med)}."))
+    m_i = int(np.argmax(f))
+    f0, f1, f2 = f[m_i], (f[m_i - 1] if m_i > 0 else 0.0), (f[m_i + 1] if m_i < k - 1 else 0.0)
+    den = (f0 - f1) + (f0 - f2)
+    mode = lb[m_i] + (f0 - f1) / den * h[m_i] if den else x[m_i]
+    S.append(_S("Mode", G, r"\text{Mode}=L+\frac{f_m-f_1}{(f_m-f_1)+(f_m-f_2)}\times h",
+                rf"\text{{modal class }}{_f(lb[m_i])}\text{{ to }}{_f(ub[m_i])};\quad \text{{Mode}}={_f(lb[m_i])}+\frac{{{_f(f0)}-{_f(f1)}}}{{({_f(f0)}-{_f(f1)})+({_f(f0)}-{_f(f2)})}}\times {_f(h[m_i])}",
+                mode, f"The most common values are around {_f(mode)}.",
+                vars=[(r"\text{Mode}", "the mode", mode),
+                      ("L", f"the lower class boundary of the modal class ({_f(lb[m_i])} to {_f(ub[m_i])}), the class with the highest frequency", lb[m_i]),
+                      ("f_m", "the frequency of the modal class", f0), ("f_1", "the frequency of the class before the modal class", f1),
+                      ("f_2", "the frequency of the class after the modal class", f2), ("h", "the width of the modal class", h[m_i])]))
+    if (x > 0).all():
+        slog = float((f * np.log10(x)).sum())
+        S.append(_S("Geometric mean", G, r"G=\text{antilog}\left(\frac{\sum f\log x}{\sum f}\right)",
+                    rf"G=\text{{antilog}}\left(\frac{{{_f(slog)}}}{{{_f(n)}}}\right)", 10 ** (slog / n),
+                    "Used for rates and ratios. G ≤ x̄."))
+        srec = float((f / x).sum())
+        S.append(_S("Harmonic mean", G, r"H=\frac{\sum f}{\sum \frac{f}{x}}", rf"H=\frac{{{_f(n)}}}{{{_f(srec)}}}", n / srec,
+                    "Used for speeds and rates. H ≤ G ≤ x̄."))
+    S.append(_S("Empirical relation (check)", G, r"\text{Mode}\approx 3\tilde{x}-2\bar{x}",
+                rf"3({_f(med)})-2({_f(mean)})", 3 * med - 2 * mean,
+                f"For moderately skewed data this should be close to the mode found above ({_f(mode)})."))
+    G = "Quartiles, deciles, percentiles"
+    q = {}
+    for kk, sym in ((1, "Q_1"), (2, "Q_2"), (3, "Q_3")):
+        q[kk], w = locate(kk, 4, sym=sym)
+        S.append(_S(f"Quartile Q{kk}", G, rf"{sym}=L+\frac{{\frac{{{kk}n}}{{4}}-C}}{{f}}\times h", w, q[kk],
+                    f"{25 * kk}% of the values are below about {_f(q[kk])}."))
+    for kk in (1, 5, 9):
+        v, w = locate(kk, 10, sym=f"D_{{{kk}}}")
+        S.append(_S(f"Decile D{kk}", G, rf"D_{{{kk}}}=L+\frac{{\frac{{{kk}n}}{{10}}-C}}{{f}}\times h", w, v,
+                    f"{10 * kk}% of the values are below about {_f(v)}."))
+    p = {}
+    for kk in (10, 90):
+        p[kk], w = locate(kk, 100, sym=f"P_{{{kk}}}")
+        S.append(_S(f"Percentile P{kk}", G, rf"P_{{{kk}}}=L+\frac{{\frac{{{kk}n}}{{100}}-C}}{{f}}\times h", w, p[kk],
+                    f"{kk}% of the values are below about {_f(p[kk])}."))
+    extra_ctx = {"sfx": sfx, "n": n, "data_kind": "grouped", "loc_vars": loc_vars}
+    if (x > 0).all():
+        extra_ctx.update({"slog": slog, "gm": 10 ** (slog / n), "srec": srec, "hm": n / srec})
+    out = _dispersion_shape(S, "grouped", n, mean, med, mode, q, p[10], p[90], x, f, tab, float(lb[0]), float(ub[-1]), extra_ctx=extra_ctx,
+                            locate=lambda kk, m: locate(kk, m, sym=f"P_{{{kk}}}"), h=h)
+    out.update({"lb": lb, "ub": ub, "mid": x, "f": f, "cf": cf, "labels": labels})
+    return out
+
+
+# ---------- showing the results ---------------------------------------------------------------------------------------
+STAT_GROUPS = ["Central tendency", "Quartiles, deciles, percentiles", "Dispersion (spread)", "Shape: skewness and kurtosis",
+               "Five-number summary and outliers"]
+GROUP_ICONS = {"Central tendency": "🎯", "Quartiles, deciles, percentiles": "📍", "Dispersion (spread)": "📏",
+               "Shape: skewness and kurtosis": "🔀", "Five-number summary and outliers": "📦"}
+
+
+def _show_step(s: dict, colour: str) -> None:
+    with st.container(border=True):
+        val = "" if s["value"] is None or s["extra"] in ("moments", "five") else (
+            f"{_f(s['value'])}" + ("%" if s["extra"] == "%" else ""))
+        st.markdown(f"<div style='font-weight:800;color:{colour};font-size:1.02rem;'>{html.escape(s['name'])}"
+                    + (f" <span style='float:right;background:{colour}18;border-radius:8px;padding:1px 10px;'>= {html.escape(val)}</span>"
+                       if val else "") + "</div>", unsafe_allow_html=True)
+        st.latex(s["formula"])
+        st.latex(s["work"] + (rf"={_f(s['value'])}" if val and s["extra"] not in ("count",) and not s["work"].rstrip().endswith(_f(s["value"])) else ""))
+        if s["extra"] and s["extra"] not in ("%", "moments", "five", "count"):
+            st.caption(s["extra"])
+        if s.get("vars"):
+            st.markdown("**Where:**\n" + vars_markdown(s["vars"]))
+        st.markdown(f"💬 {s['meaning']}")
+
+
+def _results_table(res: dict) -> pd.DataFrame:
+    rows = []
+    for s in res["steps"]:
+        if s["extra"] == "five":
+            continue
+        v = s["value"]
+        rows.append({"Group": s["group"], "Measure": s["name"],
+                     "Value": "—" if v is None else (_f(v) + ("%" if s["extra"] == "%" else ""))})
+    return pd.DataFrame(rows)
+
+
+GROUP_COLOURS = {"Central tendency": "#4F46E5", "Quartiles, deciles, percentiles": "#0891B2", "Dispersion (spread)": "#059669",
+                 "Shape: skewness and kurtosis": "#D97706", "Five-number summary and outliers": "#DB2777"}
+
+
+def descriptive_graphs(res: dict, title: str) -> list:
+    """Plotly figures with a short 'how to read it' note each."""
+    k = res["key"]
+    figs = []
+    lines = [("Mean", k["mean"], "#DC2626"), ("Median", k["median"], "#2563EB")] + (
+        [("Mode", k["mode"], "#059669")] if k["mode"] is not None else [])
+
+    def add_lines(fig, ymax):
+        for nm, v, c in lines:  # dashed lines, named in the legend (labels on the chart would overlap)
+            fig.add_trace(go.Scatter(x=[v, v], y=[0, ymax * 1.08], mode="lines", line=dict(color=c, dash="dash", width=2),
+                                     name=f"{nm} = {_f(v, 2)}"))
+
+    def lay(fig, t, xt, yt):
+        fig.update_layout(title=t, xaxis_title=xt, yaxis_title=yt, template="plotly_white", height=400,
+                          margin=dict(l=40, r=20, t=60, b=40), bargap=0)
+        return fig
+
+    if res["kind"] == "grouped":
+        lb, ub, f, mid, cf = res["lb"], res["ub"], res["f"], res["mid"], res["cf"]
+        h = ub - lb
+        equal = np.allclose(h, h[0])
+        y = f if equal else f / h
+        fig = go.Figure(go.Bar(x=mid, y=y, width=h, marker=dict(color="#818CF8", line=dict(color="#312E81", width=1.2)),
+                               text=[_f(v) for v in f], textposition="outside", name="frequency"))
+        add_lines(fig, y.max())
+        figs.append((lay(fig, f"Histogram of {title}", "Class boundaries", "Frequency" if equal else "Frequency density (f ÷ h)"),
+                     "Bars stand on the class boundaries with no gaps. " + ("" if equal else "The classes have different widths, so the height is frequency density (f ÷ width). ") +
+                     "The dashed lines show the mean, median and mode: if mean > median > mode the data are skewed to the right."))
+        px_ = np.concatenate([[lb[0] - h[0] / 2], mid, [ub[-1] + h[-1] / 2]])
+        py_ = np.concatenate([[0], f, [0]])
+        fig = go.Figure(go.Bar(x=mid, y=f, width=h, marker=dict(color="rgba(129,140,248,.25)", line=dict(color="#A5B4FC", width=1)), name="histogram"))
+        fig.add_trace(go.Scatter(x=px_, y=py_, mode="lines+markers", line=dict(color="#DC2626", width=3), name="frequency polygon"))
+        figs.append((lay(fig, "Frequency polygon", "Class mid-points", "Frequency"),
+                     "Join the tops of the bars at the mid-points, and close the shape on the axis half a class before and after."))
+        more = n_ = k["n"]
+        less_x = np.concatenate([[lb[0]], ub])
+        less_y = np.concatenate([[0], cf])
+        more_y = np.concatenate([[more], more - cf])
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=less_x, y=less_y, mode="lines+markers", name="'Less than' ogive", line=dict(color="#2563EB", width=3)))
+        fig.add_trace(go.Scatter(x=less_x, y=more_y, mode="lines+markers", name="'More than' ogive", line=dict(color="#D97706", width=3)))
+        fig.add_trace(go.Scatter(x=[k["median"]], y=[n_ / 2], mode="markers+text", text=[f"Median ≈ {_f(k['median'], 2)}"],
+                                 textposition="top right", marker=dict(size=12, color="#DC2626"), name="median"))
+        for nm, v in (("Q1", k["q"][1]), ("Q3", k["q"][3])):
+            fig.add_vline(x=v, line_dash="dot", line_color="#64748B", annotation_text=nm)
+        figs.append((lay(fig, "Ogives (cumulative frequency curves)", "Upper / lower class boundaries", "Cumulative frequency"),
+                     "The 'less than' ogive plots cumulative frequency at each upper boundary. The two ogives cross at the median. "
+                     "Read Q1 and Q3 at n/4 and 3n/4 on the y-axis."))
+        pie_labels, pie_vals = res["labels"], f
+    else:
+        ux, uf = res["table"]["x"].to_numpy(), res["table"]["f"].to_numpy()
+        if len(ux) <= (10 if res["raw"] else 25):
+            fig = go.Figure(go.Bar(x=ux, y=uf, marker=dict(color="#818CF8", line=dict(color="#312E81", width=1)),
+                                   text=[_f(v) for v in uf], textposition="outside", width=0.6 * (np.min(np.diff(ux)) if len(ux) > 1 else 1)))
+            add_lines(fig, uf.max())
+            figs.append((lay(fig, f"Frequency bar chart of {title}", "Value x", "Frequency f"),
+                         "Each bar shows how often a value occurs. The tallest bar is the mode."))
+            fig = go.Figure(go.Scatter(x=ux, y=uf, mode="lines+markers", line=dict(color="#DC2626", width=3)))
+            figs.append((lay(fig, "Frequency polygon", "Value x", "Frequency f"), "Join the frequencies of the values with straight lines."))
+        fig = go.Figure(go.Histogram(x=res["xs"], marker=dict(color="#A78BFA", line=dict(color="#4C1D95", width=1)), name="frequency"))
+        add_lines(fig, max(np.histogram(res["xs"], bins="auto")[0].max(), 1))
+        figs.append((lay(fig, f"Histogram of {title}", "Value", "Frequency"),
+                     "The values are put into equal classes automatically. Look at the shape: a long right tail means positive skew."))
+        cfx = np.cumsum(uf)
+        fig = go.Figure(go.Scatter(x=ux, y=cfx, mode="lines+markers", line=dict(color="#2563EB", width=3, shape="hv")))
+        figs.append((lay(fig, "Cumulative frequency (ogive)", "Value x", "Cumulative frequency"),
+                     "Each step shows how many values are at or below x. Read the median at n/2."))
+        pie_labels, pie_vals = [_f(v) for v in ux], uf
+    q = k["q"]
+    fig = go.Figure(go.Box(q1=[q[1]], median=[q[2]], q3=[q[3]], lowerfence=[max(k["min"], k["fences"][0])],
+                           upperfence=[min(k["max"], k["fences"][1])], mean=[k["mean"]], name=title, orientation="h",
+                           marker_color="#DB2777", boxmean=True))
+    if res["kind"] != "grouped":
+        out = [v for v in np.unique(res["xs"]) if v < k["fences"][0] or v > k["fences"][1]]
+        if out:
+            fig.add_trace(go.Scatter(x=out, y=[title] * len(out), mode="markers", marker=dict(color="#DC2626", size=10, symbol="x"), name="outliers"))
+    fig.update_layout(title="Box plot (five-number summary)", template="plotly_white", height=300, showlegend=False,
+                      margin=dict(l=40, r=20, t=60, b=40))
+    figs.append((fig, f"Box from Q1 = {_f(q[1], 2)} to Q3 = {_f(q[3], 2)}, line at the median {_f(q[2], 2)}, dashed line at the mean. "
+                      "Whiskers reach the smallest and largest values inside the 1.5 × IQR fences" +
+                      (" (estimated from the classes)." if res["kind"] == "grouped" else "; red crosses are outliers.")))
+    if len(pie_vals) <= 12:
+        fig = go.Figure(go.Pie(labels=pie_labels, values=pie_vals, hole=0.35, sort=False))
+        fig.update_layout(title="Share of each class / value (pie chart)", height=380, margin=dict(l=20, r=20, t=60, b=20))
+        figs.append((fig, "Each slice is the frequency as a share of the total: angle = f ÷ n × 360°."))
+    return figs
+
+
+def stem_and_leaf(xs) -> str:
+    xs = np.asarray(xs, float)
+    if not np.allclose(xs, np.round(xs)) or xs.min() < 0 or xs.max() >= 1000:
+        return ""
+    xs = xs.astype(int)
+    stems = {}
+    for v in sorted(xs):
+        stems.setdefault(v // 10, []).append(v % 10)
+    return "\n".join(f"{s:>3} | {' '.join(str(l) for l in stems.get(s, []))}" for s in range(min(stems), max(stems) + 1)) + \
+        "\n\nKey: 5 | 2 means 52"
+
+
+def desc_graph_pngs(res: dict, title: str) -> list:
+    """Two print-quality charts for the PDF (matplotlib): histogram/bar chart with mean-median-mode, and ogive + box plot."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    k = res["key"]
+    out = []
+
+    def done(fig):
+        b = io.BytesIO()
+        fig.tight_layout()
+        fig.savefig(b, format="png", dpi=170)
+        plt.close(fig)
+        out.append(b.getvalue())
+
+    fig, ax = plt.subplots(figsize=(9, 3.8))
+    if res["kind"] == "grouped":
+        lb, ub, f = res["lb"], res["ub"], res["f"]
+        h = ub - lb
+        y = f if np.allclose(h, h[0]) else f / h
+        ax.bar(lb, y, width=h, align="edge", color="#A5B4FC", edgecolor="#312E81")
+        mid = (lb + ub) / 2
+        ax.plot(np.r_[lb[0] - h[0] / 2, mid, ub[-1] + h[-1] / 2], np.r_[0, y, 0], "o-", color="#DC2626", lw=2, label="frequency polygon")
+        ax.set_xlabel("Class boundaries")
+    else:
+        ux, uf = res["table"]["x"].to_numpy(), res["table"]["f"].to_numpy()
+        if len(ux) <= (10 if res["raw"] else 25):
+            ax.bar(ux, uf, width=0.6 * (np.min(np.diff(ux)) if len(ux) > 1 else 1), color="#A5B4FC", edgecolor="#312E81")
+        else:
+            ax.hist(res["xs"], bins="sturges", color="#A5B4FC", edgecolor="#312E81")
+        ax.set_xlabel("Value")
+    for nm, v, c in (("Mean", k["mean"], "#DC2626"), ("Median", k["median"], "#2563EB"), ("Mode", k["mode"], "#059669")):
+        if v is not None:
+            ax.axvline(v, ls="--", color=c, lw=1.6, label=f"{nm} = {_f(v, 2)}")
+    ax.set_ylabel("Frequency")
+    ax.set_title(f"Frequency chart of {title}" if res["kind"] != "grouped" and len(res["table"]) <= (10 if res["raw"] else 25)
+                 else f"Histogram of {title}")
+    ax.legend(fontsize=8)
+    ax.spines[["top", "right"]].set_visible(False)
+    done(fig)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(9, 3.8), gridspec_kw={"width_ratios": [1.4, 1]})
+    if res["kind"] == "grouped":
+        xs_ = np.r_[res["lb"][0], res["ub"]]
+        a1.plot(xs_, np.r_[0, res["cf"]], "o-", color="#2563EB", lw=2, label="less than")
+        a1.plot(xs_, np.r_[k["n"], k["n"] - res["cf"]], "o-", color="#D97706", lw=2, label="more than")
+        a1.plot([k["median"]], [k["n"] / 2], "o", color="#DC2626", ms=8, label=f"median ≈ {_f(k['median'], 2)}")
+        a1.legend(fontsize=8)
+    else:
+        ux, uf = res["table"]["x"].to_numpy(), res["table"]["f"].to_numpy()
+        a1.step(ux, np.cumsum(uf), where="post", color="#2563EB", lw=2)
+    a1.set_title("Ogive (cumulative frequency)")
+    a1.set_ylabel("Cumulative frequency")
+    a1.spines[["top", "right"]].set_visible(False)
+    q = k["q"]
+    lo_w, hi_w = max(k["min"], k["fences"][0]), min(k["max"], k["fences"][1])
+    box_ = [{"med": q[2], "q1": q[1], "q3": q[3], "whislo": lo_w, "whishi": hi_w, "mean": k["mean"], "fliers": []}]
+    kw_ = dict(showmeans=True, widths=0.5, patch_artist=True, boxprops=dict(facecolor="#FBCFE8"))
+    try:
+        a2.bxp(box_, orientation="horizontal", **kw_)
+    except TypeError:  # matplotlib older than 3.10
+        a2.bxp(box_, vert=False, **kw_)
+    a2.set_yticks([])
+    a2.set_title("Box plot")
+    a2.spines[["top", "right", "left"]].set_visible(False)
+    done(fig)
+    return out
+
+
+def build_desc_pdf(res: dict, title: str) -> bytes:
+    """All the worked steps as a PDF (maths typeset), with the MathMate footer on every page."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.units import cm
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether
+    from html import escape as _esc
+    import tempfile, shutil
+    REG, BOLD, ITAL = _pdf_fonts()
+    esc = lambda t: _esc(font_safe(t, REG))
+    tmp = tempfile.mkdtemp(prefix="mm_desc_")
+    cnt = [0]
+
+    def sym_tag(tex, size=10):
+        """A symbol drawn as typeset maths, inline in a sentence."""
+        tex = tex.replace(r"\sum", r"\Sigma ")
+        r = math_image(tex, size)
+        if not r:
+            return f"<font name='{BOLD}'>{esc(latex_to_text(tex))}</font>"
+        png, w, h, d = r
+        cnt[0] += 1
+        path = os.path.join(tmp, f"s{cnt[0]}.png")
+        with open(path, "wb") as fh:
+            fh.write(png)
+        return f'<img src="{path}" width="{w:.2f}" height="{h:.2f}" valign="{-d:.2f}"/>'
+    W = A4[0] - 3.4 * cm
+    S_ = lambda nm, size=10, font=None, **kw: ParagraphStyle(nm, fontName=font or REG, fontSize=size, leading=size * 1.4, **kw)
+
+    def img(tex, size=12):
+        r = math_image(tex, size, display=True)
+        if not r:
+            return Paragraph(esc(latex_to_text(tex)), S_("fx", 10))
+        png, w, h, _ = r
+        if w > W - 12:
+            h, w = h * (W - 12) / w, W - 12
+        return RLImage(io.BytesIO(png), width=w, height=h, hAlign="LEFT")
+
+    def footer(c, d):
+        c.saveState()
+        c.setFont(REG, 8)
+        c.setFillColor(colors.HexColor("#555555"))
+        c.drawString(1.7 * cm, 1.0 * cm, BRAND_FOOTER)
+        c.drawRightString(A4[0] - 1.7 * cm, 1.0 * cm, f"Page {d.page}")
+        c.restoreState()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=1.7 * cm, rightMargin=1.7 * cm, topMargin=1.5 * cm, bottomMargin=1.7 * cm,
+                            title=f"Descriptive statistics: {title}", author="MathMate AI (Dr Assad Rehman)")
+    kind = "Grouped data" if res["kind"] == "grouped" else ("Raw (ungrouped) data" if res["raw"] else "Ungrouped frequency table")
+    story = [Paragraph(esc(f"Descriptive statistics: {title}"), S_("t", 17, BOLD, textColor=colors.HexColor("#4338CA"))),
+             Paragraph(esc(f"{kind} · n = {_f(res['key']['n'])} · made {dt.date.today().strftime('%d %B %Y')}"), S_("st", 9.5, textColor=colors.HexColor("#475569"))),
+             Spacer(1, 8)]
+    tab = res["table"].copy()
+    cols = list(tab.columns)[:9]
+    data = [cols] + [[_f(v, 3) if isinstance(v, (int, float, np.floating)) else str(v) for v in r] for r in tab[cols].values.tolist()]
+    tot = ["Σ"] + [(_f(tab[c].sum(), 3) if c in ("f", "fx", "fx²", "f|x − x̄|", "f(x − x̄)²") else "") for c in cols[1:]]
+    data.append(tot)
+    data = [[Paragraph(esc(str(c)), S_("c", 8)) for c in r] for r in data]
+    t = Table(data, repeatRows=1)
+    t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+                           ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E0E7FF")),
+                           ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F1F5F9"))]))
+    story += [Paragraph("Table of working", S_("h", 12, BOLD)), Spacer(1, 3), t, Spacer(1, 8)]
+    try:
+        story += [Paragraph("Graphs", S_("h2", 12, BOLD)), Spacer(1, 3)] + \
+            [RLImage(io.BytesIO(png), width=W, height=W * 0.42) for png in desc_graph_pngs(res, title)]
+    except Exception:
+        pass
+    for g in STAT_GROUPS:
+        steps = [s for s in res["steps"] if s["group"] == g]
+        if not steps:
+            continue
+        col = GROUP_COLOURS[g]
+        story += [Spacer(1, 6), Paragraph(esc(g), S_("g", 13, BOLD, textColor=colors.HexColor(col))), Spacer(1, 2)]
+        for s in steps:
+            val = "" if s["value"] is None or s["extra"] in ("moments", "five") else f" = {_f(s['value'])}" + ("%" if s["extra"] == "%" else "")
+            wk = s["work"] + (rf"={_f(s['value'])}" if val and s["extra"] != "count" and not s["work"].rstrip().endswith(_f(s["value"])) else "")
+            part = [Paragraph(f"<font name='{BOLD}'>{esc(s['name'])}{esc(val)}</font>", S_("n", 10.5)), img(s["formula"], 11.5),
+                    img(wk, 11.5)]
+            if s["extra"] and s["extra"] not in ("%", "moments", "five", "count"):
+                part.append(Paragraph(esc(s["extra"]), S_("e", 8.5, textColor=colors.HexColor("#64748B"))))
+            if s.get("vars"):
+                part.append(Paragraph(f"<font name='{BOLD}'>Where:</font>", S_("wh", 9)))
+                for sym, meaning, v in s["vars"]:
+                    part.append(Paragraph(f"{sym_tag(sym)} = {esc(meaning)}" +
+                                          (f" = <font name='{BOLD}'>{esc(_f(v))}</font>" if v is not None else ""),
+                                          S_("wv", 9, leftIndent=12, bulletIndent=2, autoLeading="max"), bulletText="•"))
+            part.append(Paragraph(esc(s["meaning"]), S_("m", 9.5, textColor=colors.HexColor("#334155"))))
+            story.append(KeepTogether(part + [Spacer(1, 6)]))
+    try:
+        doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return buf.getvalue()
+
+
+def render_descriptive(res: dict, title: str) -> None:
+    k = res["key"]
+    kind = "Grouped data" if res["kind"] == "grouped" else ("Raw (ungrouped) data" if res["raw"] else "Ungrouped frequency table")
+    st.markdown(f"<div style='background:linear-gradient(90deg,#4F46E5,#0891B2);color:white;border-radius:14px;padding:12px 18px;'>"
+                f"<b>{html.escape(kind)}</b>" + ("" if title.lower() in kind.lower() else f" · {html.escape(title)}") +
+                f" · n = {_f(k['n'])}</div>", unsafe_allow_html=True)
+    c = st.columns(6)
+    for col, (lbl, v) in zip(c, [("n", k["n"]), ("Mean", k["mean"]), ("Median", k["median"]),
+                                 ("Mode", k["mode"]), ("Std dev σ", k["sd"]), ("IQR", k["iqr"])]):
+        col.metric(lbl, "—" if v is None else _f(v, 3))
+    tabs = st.tabs(["📋 Working table"] + [f"{GROUP_ICONS[g]} {g.split(':')[0]}" for g in STAT_GROUPS] +
+                   ["📊 Graphs", "🧾 All results"])
+    with tabs[0]:
+        st.markdown("Every calculation below uses the sums from this table. **x** = " +
+                    ("class mid-point = (lower + upper) ÷ 2" if res["kind"] == "grouped" else "value") +
+                    ", **f** = frequency, **cf** = cumulative frequency.")
+        tab = res["table"]
+        tot = {c_: (tab[c_].sum() if c_ in ("f", "fx", "fx²", "f|x − x̄|", "f(x − x̄)²", "f(x − x̄)³", "f(x − x̄)⁴") else None)
+               for c_ in tab.columns}
+        fmt = lambda v: _f(v, 4) if isinstance(v, (int, float, np.integer, np.floating)) else ("" if v is None else str(v))
+        show = tab.apply(lambda col_: col_.map(fmt))
+        show.loc[len(show)] = ["Σ (total)" if i == 0 else ("" if tot[c_] is None else _f(tot[c_], 4)) for i, c_ in enumerate(tab.columns)]
+        st.dataframe(show, **WIDE, hide_index=True)
+        if res["kind"] == "grouped":
+            hh = res["ub"] - res["lb"]
+            st.caption(f"Class width h = {_f(hh[0])}" if np.allclose(hh, hh[0]) else "The classes have different widths: each uses its own h.")
+            if not np.allclose(res["lb"], res["table"]["Class"].str.split(" – ").str[0].astype(float)):
+                st.info("Your classes have gaps (like 10–19, 20–29), so the **class boundaries** (9.5–19.5, …) are used for "
+                        "the median, mode, quartiles and the histogram.")
+        elif res["raw"]:
+            st.markdown("**Data in order (ascending):** " + ", ".join(_f(v) for v in res["xs"]))
+            sl = stem_and_leaf(res["xs"])
+            if sl:
+                with st.expander("🌿 Stem-and-leaf display"):
+                    st.code(sl)
+    for i, g in enumerate(STAT_GROUPS, 1):
+        with tabs[i]:
+            for s in [s for s in res["steps"] if s["group"] == g]:
+                _show_step(s, GROUP_COLOURS[g])
+            if g == "Quartiles, deciles, percentiles":
+                with st.container(border=True):
+                    st.markdown("**🔎 Find any percentile**")
+                    pk = st.slider("Percentile k", 1, 99, 75, key=f"pk_{res['kind']}")
+                    v, w = res["locate"](pk, 100)
+                    st.latex(w + rf"={_f(v)}")
+                    if res.get("loc_vars", {}).get((pk, 100)):
+                        st.markdown("**Where:**\n" + vars_markdown(res["loc_vars"][(pk, 100)]))
+                    st.markdown(f"💬 {pk}% of the values are {'below' if res['kind'] == 'grouped' else 'at or below'} about **{_f(v)}**.")
+            if g == "Shape: skewness and kurtosis":
+                st.info("**How to read skewness:** 0 = symmetric · positive = tail to the right (mean > median > mode) · "
+                        "negative = tail to the left (mean < median < mode).  \n**Kurtosis:** β₂ = 3 normal (mesokurtic), "
+                        "> 3 peaked (leptokurtic), < 3 flat (platykurtic).")
+    with tabs[len(STAT_GROUPS) + 1]:
+        for fig, note in descriptive_graphs(res, title):
+            st.plotly_chart(fig, **WIDE)
+            st.caption("📖 " + note)
+    with tabs[len(STAT_GROUPS) + 2]:
+        st.dataframe(_results_table(res), **WIDE, hide_index=True)
+    try:
+        pdf = build_desc_pdf(res, title)
+        st.download_button("📕 Download all workings (PDF)", pdf, "descriptive_statistics.pdf", "application/pdf",
+                           key=f"desc_pdf_{res['kind']}")
+    except Exception as e:
+        st.caption(f"PDF not available: {e}")
+
+
+def stats_frame(inp: dict) -> pd.DataFrame:
+    """A DataFrame for the Charts and Hypothesis-test sections, whatever the input kind."""
+    if inp["kind"] == "df":
+        return inp["df"]
+    if inp["kind"] == "raw":
+        return pd.DataFrame({"value": inp["values"]})
+    if inp["kind"] == "freq":
+        return pd.DataFrame({"value": np.repeat(inp["x"], np.asarray(inp["f"], int))})
+    cl = np.asarray(inp["classes"], float)
+    return pd.DataFrame({"value (class mid-point)": np.repeat((cl[:, 0] + cl[:, 1]) / 2, cl[:, 2].astype(int))})
+
+
+def descriptive_section(inp: dict, df: pd.DataFrame, num: list) -> None:
+    if inp["kind"] == "grouped":
+        render_descriptive(grouped_stats(inp["classes"]), inp.get("label", "Grouped data"))
+        return
+    if inp["kind"] == "freq":
+        render_descriptive(ungrouped_stats(inp["x"], inp["f"]), inp.get("label", "Frequency table"))
+        return
+    if inp["kind"] == "raw":
+        vals = inp["values"]
+        title = inp.get("label", "Raw data")
+    else:
+        col = st.selectbox("Column", num, key="desc_col")
+        vals = df[col].dropna().astype(float).tolist()
+        title = col
+    mode = st.radio("Treat these values as…", ["Ungrouped (raw) data", "Grouped data (make classes for me)"], horizontal=True,
+                    key="desc_treat")
+    if mode.startswith("Ungrouped"):
+        render_descriptive(ungrouped_stats(vals), title)
+        return
+    lo_, hi_ = min(vals), max(vals)
+    k_sturges = int(np.ceil(1 + 3.322 * np.log10(len(vals))))
+    c1, c2, c3 = st.columns(3)
+    kcl = c1.number_input("Number of classes", 2, 30, k_sturges, key="desc_k")
+    start = c2.number_input("First class starts at", value=float(np.floor(lo_)), key="desc_start")
+    width = c3.number_input("Class width h", value=float(max(np.ceil((hi_ - start) / kcl * 100) / 100, 0.01)), min_value=0.01,
+                            key="desc_h")
+    st.caption(f"Sturges' rule suggests k = 1 + 3.322 log n = {k_sturges} classes. Classes are [lower, upper): a value equal "
+               f"to an upper limit goes into the next class.")
+    edges = start + width * np.arange(int(kcl) + 1)
+    if edges[-1] <= hi_:
+        st.warning(f"The classes end at {_f(edges[-1])} but the largest value is {_f(hi_)}: increase the width or the number of classes.")
+        return
+    if start > lo_:
+        st.warning(f"The first class starts at {_f(start)} but the smallest value is {_f(lo_)}.")
+        return
+    counts = np.histogram(vals, bins=edges)[0]
+    # np.histogram puts the max into the last bin inclusively; fine since edges[-1] > max
+    classes = [[edges[i], edges[i + 1], counts[i]] for i in range(len(counts))]
+    render_descriptive(grouped_stats(classes), f"{title} (grouped)")
+
+
+def page_stats_lab():
+    page_header('📊 Stats Lab', "Enter data any way you like (CSV, typed raw data, a frequency table, grouped classes, or a "
+               "photo/PDF of a table) → every descriptive measure with full working, graphs, and hypothesis tests.", style='stats')
+    inp = stats_input()
+    if not inp:
+        return
+    df = stats_frame(inp)
+    if inp["kind"] == "df":
+        st.dataframe(df.head(50), **WIDE)
     num = df.select_dtypes("number").columns.tolist()
     cat = [c for c in df.columns if c not in num or df[c].nunique() <= 10]
     if not num:
-        st.error("The file needs at least one numeric column.")
+        st.error("The data need at least one numeric column.")
         return
     sections = ["📋 Descriptive stats", "📈 Charts (with how-to guides)", "🧪 Hypothesis tests"]
     sec = st.radio("Section", sections, horizontal=True, key="stats_section", label_visibility="collapsed")
     st.divider()
     if sec == sections[0]:
-        col = st.selectbox("Column", num, key="desc_col")
-        x = df[col].dropna()
-        q1, q3 = x.quantile(0.25), x.quantile(0.75)
-        iqr = q3 - q1
-        outliers = x[(x < q1 - 1.5 * iqr) | (x > q3 + 1.5 * iqr)]
-        modes = x.mode()
-        table = pd.DataFrame({
-            "Statistic": ["Count n", "Mean", "Median", "Mode", "Std dev (sample)", "Variance (sample)", "Min", "Q1",
-                          "Q3", "Max", "IQR", "Skewness", "Kurtosis (excess)", "Outliers (1.5×IQR rule)"],
-            "Value": [len(x), x.mean(), x.median(), modes.iloc[0] if len(modes) else np.nan, x.std(), x.var(),
-                      x.min(), q1, q3, x.max(), iqr, stats.skew(x), stats.kurtosis(x), len(outliers)],
-        })
-        table["Value"] = table["Value"].map(lambda v: f"{v:.4g}" if isinstance(v, (float, np.floating)) else str(v))
-        st.table(table)
-        sk = stats.skew(x)
-        shape = "roughly symmetric" if abs(sk) < 0.5 else ("right-skewed (long tail to the right)" if sk > 0 else "left-skewed (long tail to the left)")
-        st.markdown(f"**In plain words:** the average {col} is **{x.mean():.3g}** and a typical value is about "
-                    f"**{x.std():.3g}** away from it. The distribution is {shape}; {len(outliers)} outlier(s) found.")
-        with st.expander("Python code"):
-            st.code(f"x = df['{col}'].dropna()\nprint(x.describe())\nprint('variance', x.var())\n"
-                    f"from scipy import stats\nprint('skew', stats.skew(x))", language="python")
+        descriptive_section(inp, df, num)
+    if sec != sections[0] and inp["kind"] == "grouped":
+        st.caption("ℹ️ For grouped data, each value is taken as its class mid-point here (an approximation).")
     if sec == sections[1]:
         charts_section(df, num, cat)
     if sec == sections[2]:
@@ -5711,8 +6854,8 @@ def render_full_notes(sections: list, ver: dict) -> None:
         if ex["problem"]:
             with st.container(border=True):
                 st.markdown(f"✏️ **Worked example.** {fix_math(ex['problem'])}")
-                for j, stp in enumerate(ex["steps"], 1):
-                    st.markdown(f"{j}. {fix_math(stp)}")
+                for j, (stp, mk) in enumerate(zip(ex["steps"], step_marks(ex["steps"])), 1):
+                    st.markdown(f"{j}. {fix_math(stp)}" + step_mark_md(mk), unsafe_allow_html=True)
                 if ex["answer"]:
                     st.success(f"**Answer:** {fix_math(ex['answer'])}")
                 if ver.get(f"N{i}"):
@@ -5727,6 +6870,255 @@ def render_full_notes(sections: list, ver: dict) -> None:
                 st.markdown(f"- {fix_math(t)}")
         if s["remember"]:
             st.warning(f"📌 **Remember:** {fix_math(s['remember'])}")
+
+
+# ---- Step-by-step arithmetic check: every "... = number" line with only numbers is recomputed by SymPy -------------
+def _brace_arg(s: str, i: int):
+    """s[i] == '{' -> (content, index after the closing brace)."""
+    depth, j = 0, i
+    while j < len(s):
+        if s[j] == "{":
+            depth += 1
+        elif s[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return s[i + 1:j], j + 1
+        j += 1
+    return None, len(s)
+
+
+def _tex_to_py(t: str) -> str | None:
+    t = t.strip().strip("$").strip()
+    t = re.sub(r"\\(left|right|displaystyle|quad|qquad)\b|\\[,;!]", " ", t)
+    if re.search(r"\\(log|text|mathrm|operatorname|binom|sum|prod|int|lim|Phi|bar|hat|begin)\b|[%!,|]", t):
+        return None
+    t = t.replace(r"\times", "*").replace(r"\cdot", "*").replace(r"\div", "/").replace("−", "-").replace(r"\pi", "(pi)")
+    t = re.sub(r"\\[dt]frac", r"\\frac", t)
+    for _ in range(40):  # \frac{a}{b} and \sqrt{a}, innermost first
+        m = re.search(r"\\frac\s*\{", t)
+        m2 = re.search(r"\\sqrt\s*(\[[^\]]*\])?\s*\{", t)
+        if not m and not m2:
+            break
+        if m and (not m2 or m.start() < m2.start()):
+            a, k = _brace_arg(t, m.end() - 1)
+            k2 = t.find("{", k)
+            if a is None or k2 < 0 or t[k:k2].strip():
+                return None
+            b, k3 = _brace_arg(t, k2)
+            if b is None:
+                return None
+            t = t[:m.start()] + f"(({a})/({b}))" + t[k3:]
+        else:
+            a, k = _brace_arg(t, m2.end() - 1)
+            if a is None:
+                return None
+            root = m2.group(1)
+            t = t[:m2.start()] + (f"(({a})**(1/({root[1:-1]})))" if root else f"sqrt({a})") + t[k:]
+    t = re.sub(r"\\(sin|cos|tan|ln|exp)\b", lambda m: {"ln": "log"}.get(m.group(1), m.group(1)), t)
+    t = t.replace("{", "(").replace("}", ")").replace("^", "**")
+    if "\\" in t or re.search(r"[<>]", t) or re.search(r"[A-DF-Za-df-z]", re.sub(r"(sqrt|sin|cos|tan|log|exp|pi)", "", t)):
+        return None  # still has letters -> symbolic, not an arithmetic line
+    return t
+
+
+@functools.lru_cache(maxsize=4096)
+def arith_check(tex: str):
+    """None if the line is not pure arithmetic; else (ok, computed, stated)."""
+    import sympy as sp
+    from sympy.parsing.sympy_parser import parse_expr, standard_transformations, implicit_multiplication_application
+    s = str(tex or "").strip().strip("$")
+    s = re.sub(r"\\approx|≈|\\simeq", "=", s)
+    if "=" not in s or re.search(r"\\neq|≠", s):
+        return None
+    segs = [x.strip() for x in s.split("=")]
+    last = segs[-1]
+    m = re.fullmatch(r"-?\s*\d+(?:\.\d+)?", last.replace(" ", ""))
+    if not m:
+        return None
+    stated = float(last.replace(" ", ""))
+    dec = len(last.split(".")[1]) if "." in last else 0
+    tol = max(0.6 * 10 ** (-dec), 0.002 * abs(stated), 1e-9)
+    tr = standard_transformations + (implicit_multiplication_application,)
+    checked = False
+    for seg in segs[:-1]:
+        py = _tex_to_py(seg)
+        if not py or not re.search(r"[-+*/()]|sqrt|log|sin|cos|exp", py):
+            continue
+        try:
+            v = parse_expr(py, transformations=tr, local_dict={"e": sp.E, "pi": sp.pi})
+            if v.free_symbols:
+                continue
+            val = complex(sp.N(v))
+            if abs(val.imag) > 1e-9:
+                continue
+            val = val.real
+        except Exception:
+            continue
+        checked = True
+        if abs(val - stated) > tol:
+            return False, val, stated
+    return (True, None, stated) if checked else None
+
+
+def math_segments(text: str) -> list:
+    """The $...$ pieces of a sentence (or the whole string if it has no $)."""
+    text = str(text or "")
+    segs = re.findall(r"\$\$(.+?)\$\$|\$(.+?)\$", text, flags=re.S)
+    return [a or b for a, b in segs] if segs else ([text] if "=" in text and not re.search(r"[A-Za-z]{4,}", text) else [])
+
+
+def step_marks(lines: list) -> list:
+    """For each step/line: None (not arithmetic), True (checked OK) or (False, computed, stated)."""
+    out = []
+    for ln in lines:
+        res = [arith_check(seg) for seg in math_segments(ln) if "=" in seg]
+        res = [r for r in res if r is not None]
+        bad = next((r for r in res if not r[0]), None)
+        out.append(bad if bad else (True if res else None))
+    return out
+
+
+def pack_step_lines(pack: dict) -> dict:
+    """id -> list of step lines whose arithmetic can be checked (worked examples, notes examples, practice)."""
+    out = {}
+    for i, e in enumerate(pack.get("examples", []), 1):
+        out[f"E{i}"] = ["$" + w + "$" for stp in e.get("steps", []) for w in norm_step(stp)["work"]]
+    for i, s in enumerate(pack.get("full_notes") or [], 1):
+        out[f"N{i}"] = list((s.get("example") or {}).get("steps") or [])
+    for i, q in enumerate(pack.get("more_examples", []), 1):
+        out[f"P{i}"] = [step_text(x) for x in q.get("steps", [])]
+    return out
+
+
+def step_summary(pack: dict) -> tuple:
+    ok = bad = 0
+    for lines in pack_step_lines(pack).values():
+        for m in step_marks(lines):
+            if m is True:
+                ok += 1
+            elif m:
+                bad += 1
+    return ok, bad
+
+
+def _sig(v: float) -> str:
+    return f"{v:.6g}"
+
+
+def step_mark_md(m) -> str:
+    if m is True:
+        return " <span style='color:#059669;font-weight:700;font-size:.8rem;'>✓ arithmetic checked</span>"
+    if m:
+        return (f" <span style='color:#B45309;font-weight:700;font-size:.8rem;'>⚠️ arithmetic: should be ≈ {_sig(m[1])}, "
+                f"not {_sig(m[2])}</span>")
+    return ""
+
+
+# ---- Second AI checker: reads the notes like a strict examiner and fixes what it finds ---------------------------
+REVIEW_SYSTEM = """[task:review_notes] You are a strict university maths examiner proof-reading study notes before they go to
+students. Read every ITEM and find real problems only: a wrong formula, a wrong definition or statement, a wrong condition,
+a wrong number or step in a worked example, a wrong final answer, a typo that changes meaning, or a confusing sentence.
+Do NOT report style preferences. For each problem give the EXACT wrong text copied character for character from the item
+(short: just the wrong part, at most one sentence), and the corrected text that should replace it (same format, LaTeX
+inside $...$ where the item uses it).
+Return JSON: {"issues": [{"id": "item id", "wrong": "exact text from the item", "correct": "replacement text",
+"reason": "short reason in simple words", "severity": "error" | "typo" | "unclear"}]}. Return {"issues": []} if all is correct."""
+
+
+def _review_targets(pack: dict) -> dict:
+    tg = {}
+    for i, s in enumerate(pack.get("full_notes") or [], 1):
+        tg[f"N{i}"] = s
+    for i, e in enumerate(pack.get("examples", []), 1):
+        tg[f"E{i}"] = e
+    for i, c in enumerate(pack.get("concepts", []), 1):
+        tg[f"C{i}"] = c
+    for i, f in enumerate(pack.get("formulas", []), 1):
+        tg[f"F{i}"] = f
+    for i, q in enumerate(pack.get("more_examples", []), 1):
+        tg[f"P{i}"] = {k: q.get(k) for k in ("problem", "steps", "answer")}
+    return tg
+
+
+def _replace_in(obj, wrong: str, correct: str):
+    """Replace wrong -> correct in the string fields of obj (dict/list) in place. Returns how many fields changed."""
+    n = 0
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("verify", "from", "level", "answer_index", "subject"):
+                continue
+            if isinstance(v, str) and wrong in v:
+                obj[k] = v.replace(wrong, correct)
+                n += 1
+            elif isinstance(v, (dict, list)):
+                n += _replace_in(v, wrong, correct)
+    elif isinstance(obj, list):
+        for j, v in enumerate(obj):
+            if isinstance(v, str) and wrong in v:
+                obj[j] = v.replace(wrong, correct)
+                n += 1
+            elif isinstance(v, (dict, list)):
+                n += _replace_in(v, wrong, correct)
+    return n
+
+
+def review_pack(pack: dict, progress=None) -> dict:
+    targets = _review_targets(pack)
+    ids = list(targets)
+    batches, cur, size = [], [], 0
+    for iid in ids:
+        txt = json.dumps(targets[iid], ensure_ascii=False)
+        if cur and size + len(txt) > 9000:
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(iid)
+        size += len(txt)
+    if cur:
+        batches.append(cur)
+    issues = []
+    for bi, b in enumerate(batches):
+        if progress:
+            progress(bi / max(len(batches), 1), f"AI examiner reading part {bi + 1} of {len(batches)}…")
+        user = f"LECTURE: {pack.get('title', '')}\n\n" + "\n\n".join(
+            f"ITEM {iid}:\n{json.dumps(targets[iid], ensure_ascii=False)}" for iid in b)
+        try:
+            out = llm_json(REVIEW_SYSTEM, user, temperature=0.0, max_tokens=4000, plain=True)
+        except Exception:
+            continue
+        for it in out.get("issues") or []:
+            if not isinstance(it, dict):
+                continue
+            iid, wrong, correct = str(it.get("id", "")).strip(), str(it.get("wrong", "")), str(it.get("correct", ""))
+            if iid not in targets or not wrong.strip() or wrong == correct or \
+                    any(x["id"] == iid and x["wrong"] == wrong for x in issues):
+                continue
+            fixed = _replace_in(targets[iid], wrong, correct) > 0
+            if iid.startswith("P") and fixed:  # copy practice edits back
+                q = pack["more_examples"][int(iid[1:]) - 1]
+                q.update(targets[iid])
+            issues.append({"id": iid, "wrong": wrong, "correct": correct, "reason": str(it.get("reason", "")),
+                           "severity": str(it.get("severity", "error")), "fixed": fixed})
+    if progress:
+        progress(1.0, "Review done")
+    return {"issues": issues, "at": dt.datetime.now().strftime("%d %b %Y, %H:%M")}
+
+
+_ID_NAMES = {"N": "Detailed notes, topic", "E": "Solved example", "C": "Concept", "F": "Formula", "P": "Practice"}
+
+
+def render_review(rev: dict) -> None:
+    issues = rev.get("issues") or []
+    fixed = sum(1 for i in issues if i["fixed"])
+    if not issues:
+        st.success(f"🧐 **AI examiner review ({rev.get('at', '')}):** no problems found.")
+        return
+    st.info(f"🧐 **AI examiner review ({rev.get('at', '')}):** found {len(issues)} possible problem(s): "
+            f"**{fixed} fixed automatically**, {len(issues) - fixed} for you to check.")
+    with st.expander("See what the examiner found"):
+        for it in issues:
+            where = f"{_ID_NAMES.get(it['id'][0], 'Item')} {it['id'][1:]}"
+            st.markdown(f"{'✅ Fixed' if it['fixed'] else '👀 Check'} · **{where}** · *{it['severity']}*: {fix_math(it['reason'])}")
+            st.markdown(f"&nbsp;&nbsp;&nbsp;~~{fix_math(it['wrong'])}~~ → {fix_math(it['correct'])}")
 
 
 VERIFY_PACK_SYSTEM = """[task:verify_pack] You turn worked answers into machine checks. For each numbered ITEM, write ONE
@@ -5802,13 +7194,20 @@ def render_complete_guide(pack: dict) -> None:
                 'padding:16px 20px;margin-bottom:10px;"><div style="font-size:1.3rem;font-weight:800;">📘 Complete study guide</div>'
                 '<div style="opacity:.92;">Full, easy-language notes for every topic (definitions, formulas, properties, '
                 'theorems, methods, worked examples, mistakes and tips), plus the summary, concepts, when to use each method, '
-                'solved examples, practice and quiz. Every computable answer is re-checked by SymPy/SciPy. Download it as one PDF.</div></div>', unsafe_allow_html=True)
+                'solved examples, practice and quiz. Final answers that can be calculated are re-checked by SymPy/SciPy, the arithmetic '
+                'of every worked step is recomputed, and an AI examiner proof-reads the rest. Theory cannot be proven by a '
+                'computer, so please give it a quick read before sharing. Download it as one PDF.</div></div>', unsafe_allow_html=True)
+    import importlib.util as _ilu
+    if _ilu.find_spec("matplotlib") is None:
+        st.warning("⚠️ **matplotlib is not installed**, so the PDF cannot draw maths (symbols like σ, √ and x̄ would be "
+                   "lost). Add the line `matplotlib>=3.7` to **requirements.txt** on GitHub, then reboot the app.")
     ver = pack.get("verification") or {}
     has_notes = bool(pack.get("full_notes"))
-    c1, c2 = st.columns([1.3, 1])
-    build = c1.button("✨ Write detailed notes + verify everything" if not has_notes else "🔁 Rewrite the detailed notes",
+    c1, c2, c3 = st.columns([1.4, 1, 1])
+    build = c1.button("✨ Write detailed notes + check everything" if not has_notes else "🔁 Rewrite the detailed notes",
                       type="primary", key="cg_notes", **WIDE)
     reverify = c2.button("🔍 Verify answers only" if not ver else "🔁 Verify again", key="cg_verify", **WIDE)
+    rereview = c3.button("🧐 AI examiner review" if not pack.get("review") else "🧐 Review again", key="cg_review", **WIDE)
     if build and need_ai():
         chunks = st.session_state.get("study_chunks", [])
         bar = st.progress(0.0, "Reading your notes…")
@@ -5819,9 +7218,18 @@ def render_complete_guide(pack: dict) -> None:
             for j, t in enumerate(missing):
                 bar.progress(0.7 + 0.15 * j / max(len(missing), 1), f"Writing 'when to use it' for {t}…")
                 pack.setdefault("guides", {})[t.lower()] = make_decision_guide(t, ctx)
-            bar.progress(0.88, "Re-checking every answer with SymPy/SciPy…")
+            pack["review"] = review_pack(pack, lambda f, m: bar.progress(0.85 + 0.07 * min(f, 1.0), m))
+            bar.progress(0.93, "Re-checking answers with SymPy/SciPy…")
             pack["verification"] = ver = verify_pack(pack)
             bar.progress(1.0, "Done")
+        except Exception as e:
+            st.error(ai_error(e))
+        bar.empty()
+    elif rereview and need_ai():
+        bar = st.progress(0.0, "AI examiner is reading the notes…")
+        try:
+            pack["review"] = review_pack(pack, lambda f, m: bar.progress(min(f, 1.0), m))
+            pack["verification"] = ver = verify_pack(pack)
         except Exception as e:
             st.error(ai_error(e))
         bar.empty()
@@ -5844,7 +7252,20 @@ def render_complete_guide(pack: dict) -> None:
         if counts["mismatch"]:
             st.warning("⚠️ The checker disagrees with some answers. They are marked below: trust the checker's value.")
     else:
-        st.caption("Press **Verify everything** to re-check solved examples, concept examples, practice and quiz answers.")
+        st.caption("Press **✨ Write detailed notes + check everything** (or **Verify answers only**) to re-check final answers.")
+    s_ok, s_bad = step_summary(pack)
+    if s_ok or s_bad:
+        (st.warning if s_bad else st.success)(
+            f"🧮 **Step-by-step arithmetic:** {s_ok} worked step(s) recomputed and correct" +
+            (f", **{s_bad} with a wrong number** (marked ⚠️ below)." if s_bad else "."))
+    if pack.get("review"):
+        render_review(pack["review"])
+    with st.expander("ℹ️ What exactly is checked?"):
+        st.markdown("- ✅ **Final answers** that can be calculated (z, t, probabilities, derivatives, ranks…) are recomputed by SymPy/SciPy.\n"
+                    "- 🧮 **Every worked step** with only numbers (like $15/\\sqrt{40} = 2.371$) is recomputed.\n"
+                    "- 🧐 **The AI examiner** proof-reads definitions, formulas, theorems and steps, and fixes what it finds.\n"
+                    "- ℹ️ **Theory** (definitions, explanations, 'which test to use') cannot be *proven* by a computer: "
+                    "the examiner reduces mistakes but a quick human read is still the final check.")
 
     # 0 detailed notes
     notes = pack.get("full_notes") or []
@@ -5852,7 +7273,7 @@ def render_complete_guide(pack: dict) -> None:
     if notes:
         render_full_notes(notes, ver)
     else:
-        st.info("Press **✨ Write detailed notes + verify everything** to turn your notes into full, easy-to-read notes: "
+        st.info("Press **✨ Write detailed notes + check everything** to turn your notes into full, easy-to-read notes: "
                 "definitions, formulas with every symbol explained, properties, theorems, step-by-step methods, a worked "
                 "example, common mistakes and exam tips for each topic.")
     # 1 summary
@@ -5890,6 +7311,9 @@ def render_complete_guide(pack: dict) -> None:
                 st.markdown(f"**Step {j}{': ' + fix_math(d['title']) if d['title'] else ''}** " + fix_math(d["why"]))
                 for w in d["work"]:
                     _work_line(w)
+                    mk = step_marks(["$" + w + "$"])[0]
+                    if mk is not None:
+                        st.markdown(step_mark_md(mk), unsafe_allow_html=True)
             if e.get("answer"):
                 st.success(f"**Answer:** {fix_math(e['answer'])}")
             if ver.get(f"E{i}"):
@@ -5906,8 +7330,9 @@ def render_complete_guide(pack: dict) -> None:
         with st.container(border=True):
             st.markdown(f"**Practice {i}** ({q.get('level', '')}). {fix_math(q['problem'])}")
             with st.expander("Show solution"):
-                for j, stp in enumerate(q.get("steps", []), 1):
-                    st.markdown(f"{j}. {fix_math(step_text(stp))}")
+                lines = [step_text(stp) for stp in q.get("steps", [])]
+                for j, (ln, mk) in enumerate(zip(lines, step_marks(lines)), 1):
+                    st.markdown(f"{j}. {fix_math(ln)}" + step_mark_md(mk), unsafe_allow_html=True)
                 st.success(f"**Answer:** {fix_math(q.get('answer', ''))}")
             if ver.get(f"P{i}"):
                 st.markdown(_badge_html(ver[f"P{i}"]), unsafe_allow_html=True)
@@ -6249,7 +7674,7 @@ _CHAR_FIX = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u00a0
              "\u2007": " ", "\u2008": " ", "\u200a": " ", "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u2060": "",
              "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2026": "...",
              "\u2022": "-", "\u2192": "->", "\u2190": "<-", "\u2194": "<->", "\u21d2": "=>", "\u2248": "~", "\u2264": "<=",
-             "\u2265": ">=", "\u2260": "!=", "\u00d7": "x", "\u2713": "OK", "\u2714": "OK", "\u2717": "X"}
+             "\u2265": ">=", "\u2260": "!=", "\u00d7": "x", "\u221a": "sqrt ", "\u0304": "-bar", "\u0302": "-hat", "\u2713": "OK", "\u2714": "OK", "\u2717": "X"}
 
 
 def font_safe(text: str, font_name: str) -> str:
@@ -6270,7 +7695,9 @@ def font_safe(text: str, font_name: str) -> str:
             continue
         rep = _CHAR_FIX.get(ch)
         if rep is None:
-            rep = "".join(c for c in unicodedata.normalize("NFKD", ch) if ord(c) < 128 or has(c))
+            name = next((k for k, v in {**_GREEK, **_SYMS}.items() if v == ch), None)
+            rep = "".join(c for c in unicodedata.normalize("NFKD", ch) if ord(c) < 128 or has(c)) or \
+                (name if name else "?")
         out.append(rep)
     return "".join(out)
 
@@ -6356,7 +7783,7 @@ def build_guide_pdf(pack: dict) -> bytes:
         canvas.saveState()
         canvas.setFont(REG, 8)
         canvas.setFillColor(colors.HexColor("#64748B"))
-        canvas.drawString(1.7 * cm, 1.0 * cm, "MathMate AI · Complete study guide (Dr Assad)")
+        canvas.drawString(1.7 * cm, 1.0 * cm, BRAND_FOOTER)
         canvas.drawRightString(A4[0] - 1.7 * cm, 1.0 * cm, f"Page {doc_.page}")
         canvas.restoreState()
 
@@ -6425,6 +7852,13 @@ def build_guide_pdf(pack: dict) -> bytes:
             txt += f"<font color='{col}'>: checker's value = </font>" + img_tag(r["result"], 10)
         return Paragraph(txt, S("bg", 9, lead=12, spaceBefore=3))
 
+    def mark_txt(mk):
+        if mk is True:
+            return " <font size='8' color='#059669'>[OK arithmetic checked]</font>"
+        if mk:
+            return f" <font size='8' color='#B45309'><b>[! arithmetic: should be about {_sig(mk[1])}, not {_sig(mk[2])}]</b></font>"
+        return ""
+
     story = []
     # ---- cover
     cover = Table([[[Paragraph("MathMate AI · Complete study guide (Dr Assad Rehman)", S("c1", 11, font=BOLD, textColor=colors.HexColor("#E0E7FF"))),
@@ -6450,7 +7884,20 @@ def build_guide_pdf(pack: dict) -> bytes:
                                 ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
         story += [Paragraph("Answer check (SymPy / SciPy)", S("vh", 10, font=BOLD)), Spacer(1, 3), vt]
     else:
-        story.append(Paragraph("Answers in this guide have not been re-checked yet (press “Verify” in the app).", small))
+        story.append(Paragraph("Final answers in this guide have not been re-checked yet (press “Verify” in the app).", small))
+    s_ok, s_bad = step_summary(pack)
+    rev = pack.get("review") or {}
+    lines_ = []
+    if s_ok or s_bad:
+        lines_.append(f"<b>Worked steps:</b> {s_ok} step(s) recomputed and correct" + (f", <font color='#B45309'><b>{s_bad} with a wrong number (marked)</b></font>" if s_bad else "") + ".")
+    if rev:
+        n_i, n_f = len(rev.get("issues") or []), sum(1 for i in rev.get("issues") or [] if i.get("fixed"))
+        lines_.append("<b>AI examiner review:</b> " + ("no problems found." if not n_i else f"{n_i} possible problem(s) found, {n_f} fixed automatically" +
+                      (f", <font color='#B45309'>{n_i - n_f} left for a human check</font>" if n_i - n_f else "") + "."))
+    lines_.append("<b>What is checked:</b> final answers that can be calculated are recomputed by SymPy/SciPy; every worked step "
+                  "containing only numbers is recomputed; definitions and theory are proof-read by an AI examiner but cannot be "
+                  "proven by a computer, so a quick human read is the final check.")
+    story += [Spacer(1, 5)] + [Paragraph(x, S("ck", 9, lead=12.5, spaceAfter=2)) for x in lines_]
 
     notes = pack.get("full_notes") or []
     # ---- contents
@@ -6511,8 +7958,8 @@ def build_guide_pdf(pack: dict) -> bytes:
             ex = s["example"]
             if ex["problem"]:
                 part = [Paragraph(f"<font name='{BOLD}' color='#1D4ED8'>Worked example.</font> " + M(ex["problem"]), body)]
-                part += [Paragraph(M(x, 10), S("ws", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
-                         for j, x in enumerate(ex["steps"], 1)]
+                part += [Paragraph(M(x, 10) + mark_txt(mk), S("ws", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
+                         for j, (x, mk) in enumerate(zip(ex["steps"], step_marks(ex["steps"])), 1)]
                 if ex["answer"]:
                     part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(ex["answer"]), body))
                 b = badge(f"N{i}")
@@ -6603,6 +8050,9 @@ def build_guide_pdf(pack: dict) -> bytes:
                                       "</font> " + M(d["why"], 10), S("st", 10, spaceBefore=3)))
                 for w in d["work"]:
                     part.append(formula(w, 12.5))
+                    mk = step_marks(["$" + w + "$"])[0]
+                    if mk is not None:
+                        part.append(Paragraph(mark_txt(mk), S("mk", 8, leftIndent=0.6 * cm, lead=10)))
             if e.get("answer"):
                 part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(e["answer"]), body))
             b = badge(f"E{i}")
@@ -6615,8 +8065,9 @@ def build_guide_pdf(pack: dict) -> bytes:
         story += band("More practice", "#D97706")
         for i, q in enumerate(pack["more_examples"], 1):
             part = [Paragraph(f"<font name='{BOLD}' color='#B45309'>Practice {i}</font> ({esc(str(q.get('level', '')))}). " + M(q["problem"]), body)]
-            part += [Paragraph(M(step_text(stp), 10), S("ps", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
-                     for j, stp in enumerate(q.get("steps", []), 1)]
+            plines = [step_text(stp) for stp in q.get("steps", [])]
+            part += [Paragraph(M(x, 10) + mark_txt(mk), S("ps", 10, leftIndent=16, bulletIndent=2), bulletText=f"{j}.")
+                     for j, (x, mk) in enumerate(zip(plines, step_marks(plines)), 1)]
             part.append(Paragraph(f"<font name='{BOLD}' color='#047857'>Answer:</font> " + M(q.get("answer", "")), body))
             b = badge(f"P{i}")
             if b:
@@ -6857,6 +8308,23 @@ def build_assessment_docx(h: dict, a: dict, kind: str, number: int, key: bool) -
     FONT = "Bookman Old Style"
     doc = Document()
     for sec in doc.sections:
+        fp = sec.footer.paragraphs[0]
+        fp.alignment = 1
+        fr = fp.add_run(BRAND_FOOTER + "  ·  Page ")
+        fr.font.size, fr.font.color.rgb = Pt(8.5), RGBColor(0x55, 0x55, 0x55)
+        fld = OxmlElement("w:fldSimple")
+        fld.set(qn("w:instr"), "PAGE")
+        r_ = OxmlElement("w:r")
+        rpr = OxmlElement("w:rPr")
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), "17")
+        rpr.append(sz)
+        r_.append(rpr)
+        t_ = OxmlElement("w:t")
+        t_.text = "1"
+        r_.append(t_)
+        fld.append(r_)
+        fp._p.append(fld)
         sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
         sec.top_margin = sec.bottom_margin = Cm(1.6)
         sec.left_margin = sec.right_margin = Cm(1.8)
@@ -7083,10 +8551,16 @@ def _pdf_fonts() -> tuple:
     import tempfile as _tf
     sets = [("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
              "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf")]
+    try:  # matplotlib ships the same DejaVu fonts, so the PDF has full maths symbols wherever matplotlib is installed
+        import matplotlib as _mpl
+        _d = os.path.join(os.path.dirname(_mpl.__file__), "mpl-data", "fonts", "ttf")
+        sets.append(tuple(os.path.join(_d, n) for n in ("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-Italic.ttf")))
+    except Exception:
+        pass
     folder = os.path.join(_tf.gettempdir(), "mm_fonts")
     base = "https://raw.githubusercontent.com/google/fonts/main/apache/tinos/"
     tinos = tuple(os.path.join(folder, n) for n in ("Tinos-Regular.ttf", "Tinos-Bold.ttf", "Tinos-Italic.ttf"))
-    if not all(os.path.exists(p) for p in sets[0]) and not all(os.path.exists(p) for p in tinos):
+    if not any(all(os.path.exists(p) for p in st_) for st_ in sets) and not all(os.path.exists(p) for p in tinos):
         try:
             import requests as _rq
             os.makedirs(folder, exist_ok=True)
@@ -7215,7 +8689,14 @@ def build_assessment_pdf(h: dict, a: dict, kind: str, number: int, key: bool) ->
         for i, q in enumerate(a["questions"], 1):
             story.append(Paragraph(f"<font name='{BOLD}'>Q{i}.</font>&nbsp;&nbsp;{esc(q['answer'] or '—')}", body))
             story.append(Spacer(1, 4))
-    doc.build(story)
+    def footer(canvas, doc_):
+        canvas.saveState()
+        canvas.setFont(REG, 8)
+        canvas.setFillColor(colors.HexColor("#555555"))
+        canvas.drawCentredString(A4[0] / 2, 0.8 * cm, f"{BRAND_FOOTER}  ·  Page {doc_.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
 
 
