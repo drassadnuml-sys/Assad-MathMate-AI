@@ -77,7 +77,8 @@ st.set_page_config(page_title="MathMate AI", page_icon="🧮", layout="wide")
 
 
 
-BRAND_FOOTER = "MathMate AI · Dr Assad Rehman (National University of Modern Languages)"
+BRAND_FOOTER = "MathMate AI · Dr Assad Rehman (NUML, National University of Modern Languages)"
+BRAND_CLOSING = "Prepared with MathMate AI by Dr Assad Rehman · NUML (National University of Modern Languages)"
 
 def _new_width_api() -> bool:
     try:
@@ -4509,7 +4510,251 @@ def how_to(steps: list, tips: str = "") -> None:
             st.caption("💡 " + tips)
 
 
+# ---- ✍️ Build your own table → any chart --------------------------------------------------------------------------------
+CC_DEFAULT = pd.DataFrame({"Label": ["Maths", "Physics", "Computing", "English", "Statistics"],
+                           "Series 1": [78.0, 65.0, 88.0, 72.0, 81.0], "Series 2": [70.0, 60.0, 92.0, 75.0, 79.0]})
+CC_TYPES = ["🥧 Pie chart", "🍩 Donut chart", "📶 Bar chart", "➡️ Horizontal bar chart", "👥 Grouped (multiple) bar chart",
+            "🧱 Stacked bar chart", "📈 Line chart", "🏔️ Area chart", "🔵 Scatter plot", "📊 Histogram", "📉 Frequency polygon",
+            "📦 Box plot"]
+CC_HOW = {
+    "Pie chart": "Find the total. Each slice angle = (value ÷ total) × 360°. Draw a circle, measure each angle with a protractor "
+                 "from the top, and label every slice with its name and percentage.",
+    "Donut chart": "Same as a pie chart (angle = value ÷ total × 360°) with the centre cut out; the centre can show the total.",
+    "Bar chart": "Labels on the x-axis with equal gaps between bars; values on the y-axis starting at 0. All bars the same width.",
+    "Horizontal bar chart": "Like a bar chart turned sideways: labels on the y-axis, values on the x-axis (good for long names).",
+    "Grouped (multiple) bar chart": "For each label draw one bar per series side by side, each series in its own colour, with a key (legend).",
+    "Stacked bar chart": "One bar per label; the series are stacked on top of each other, so the full height = the total for that label.",
+    "Line chart": "Plot each value above its label and join the points with straight lines. Best when the labels are in time order.",
+    "Area chart": "A line chart with the area under the line shaded; it shows how a total builds up over time.",
+    "Scatter plot": "Each row is one point (x, y). Look for a pattern: upward = positive relationship, downward = negative.",
+    "Histogram": "Bars touch each other (no gaps) because the classes are continuous. x-axis = class boundaries, y-axis = frequency.",
+    "Frequency polygon": "Plot each frequency above the class midpoint and join the points; close it on the x-axis at both ends.",
+    "Box plot": "Draw a box from Q1 to Q3 with a line at the median, and whiskers out to the smallest and largest values (outliers as dots).",
+}
+
+
+def _cc_resize(df: pd.DataFrame, rows: int, cols: int) -> pd.DataFrame:
+    """Keep the data already typed; add empty rows/columns or drop extra ones. cols = number of value columns."""
+    df = df.copy()
+    vals = [c for c in df.columns if c != df.columns[0]]
+    label = df.columns[0]
+    while len(vals) < cols:
+        name = f"Series {len(vals) + 1}"
+        while name in df.columns:
+            name += "'"
+        df[name] = np.nan
+        vals.append(name)
+    df = df[[label] + vals[:cols]]
+    if len(df) < rows:
+        extra = pd.DataFrame({c: ([f"Item {i + 1}" for i in range(len(df), rows)] if c == label else [np.nan] * (rows - len(df)))
+                              for c in df.columns})
+        df = pd.concat([df, extra], ignore_index=True)
+    return df.iloc[:rows].reset_index(drop=True)
+
+
+def custom_chart_builder() -> None:
+    st.markdown("Make a table of your own (any number of rows and columns), type your data, then pick a chart.")
+    ss = st.session_state
+    if "cc_base" not in ss:
+        ss.cc_base = CC_DEFAULT.copy()
+    pend = ss.pop("cc_pending", None)
+    if pend:
+        ss.cc_rows, ss.cc_cols = pend
+    base = ss.cc_base
+    ss.setdefault("cc_rows", int(len(base)))
+    ss.setdefault("cc_cols", int(len(base.columns) - 1))
+    c1, c2, c3 = st.columns([1, 1, 2])
+    rows = c1.number_input("Rows", 1, 200, key="cc_rows")
+    cols = c2.number_input("Value columns", 1, 20, key="cc_cols",
+                           help="Columns of numbers. The first column (Label) is always there for names / categories.")
+    if rows != len(base) or cols != len(base.columns) - 1:
+        base = _cc_resize(ss.get("cc_last", base), int(rows), int(cols))
+        ss.cc_base = base
+        ss.pop("cc_editor", None)
+        ss.pop("cc_last", None)
+
+    def _apply(df_):
+        ss.cc_base = df_
+        ss.cc_pending = (len(df_), len(df_.columns) - 1)
+        ss.pop("cc_editor", None)
+        ss.pop("cc_last", None)
+        st.rerun()
+
+    b1, b2, b3, b4 = c3.columns(4)
+    cur = ss.get("cc_last", base)
+    if b1.button("➕ Row", key="cc_add_row", **WIDE):
+        _apply(_cc_resize(cur, len(cur) + 1, len(cur.columns) - 1))
+    if b2.button("➕ Column", key="cc_add_col", **WIDE):
+        _apply(_cc_resize(cur, len(cur), len(cur.columns)))
+    if b3.button("🧹 Clear", key="cc_clear", **WIDE):
+        _apply(pd.DataFrame({cur.columns[0]: [f"Item {i + 1}" for i in range(len(cur))],
+                             **{c: [np.nan] * len(cur) for c in cur.columns[1:]}}))
+    if b4.button("↩️ Example", key="cc_reset", **WIDE):
+        _apply(CC_DEFAULT.copy())
+    base = st.session_state.get("cc_base", base)
+    with st.expander("✏️ Rename the columns"):
+        names, cc = [], st.columns(min(len(base.columns), 4))
+        for i, c in enumerate(base.columns):
+            names.append(cc[i % len(cc)].text_input(f"Column {i + 1}", c, key=f"cc_name_{i}_{c}") or c)
+        if len(set(names)) == len(names) and names != list(base.columns):
+            ren = dict(zip(base.columns, names))
+            st.session_state.cc_base = base.rename(columns=ren)
+            if "cc_last" in st.session_state:
+                st.session_state.cc_last = st.session_state.cc_last.rename(columns=ren)
+            st.session_state.pop("cc_editor", None)
+            st.rerun()
+        elif len(set(names)) != len(names):
+            st.warning("Two columns have the same name.")
+    cfg = {base.columns[0]: st.column_config.TextColumn(base.columns[0])}
+    cfg.update({c: st.column_config.NumberColumn(c) for c in base.columns[1:]})
+    data = st.data_editor(base, num_rows="dynamic", key="cc_editor", column_config=cfg, **WIDE)
+    st.session_state.cc_last = data
+    data = data.copy()
+    for c in data.columns[1:]:
+        data[c] = pd.to_numeric(data[c], errors="coerce")
+    data[data.columns[0]] = data[data.columns[0]].fillna("").astype(str)
+    data = data[data[data.columns[1:]].notna().any(axis=1)].reset_index(drop=True)
+    if data.empty:
+        st.info("Type some numbers into the table to draw a chart.")
+        return
+    st.download_button("⬇️ Download this table (CSV)", data.to_csv(index=False).encode(), "my_table.csv", "text/csv", key="cc_csv")
+    st.divider()
+    kind = st.selectbox("Chart type", CC_TYPES, key="cc_kind")
+    name = kind.split(" ", 1)[1]
+    label, values = data.columns[0], list(data.columns[1:])
+    multi = name in ("Grouped (multiple) bar chart", "Stacked bar chart", "Line chart", "Area chart", "Box plot")
+    o1, o2 = st.columns([2, 1])
+    if multi:
+        ys = o1.multiselect("Value column(s)", values, default=values, key="cc_ys")
+    elif name == "Scatter plot":
+        xcol = o1.selectbox("x (horizontal)", values, key="cc_x")
+        ycol = o2.selectbox("y (vertical)", [v for v in values if v != xcol] or values, key="cc_y")
+        ys = [ycol]
+    else:
+        ys = [o1.selectbox("Value column", values, key="cc_y1")]
+    if not ys:
+        st.info("Pick at least one value column.")
+        return
+    hist_mode = None
+    if name in ("Histogram", "Frequency polygon"):
+        hist_mode = o2.radio("My table has…", ["Classes + frequencies", "Raw values"], key="cc_hmode",
+                             help="Classes + frequencies: the Label column holds classes like 10-20 and the value column the frequency f. "
+                                  "Raw values: the value column holds the observations themselves.")
+    title = st.text_input("Chart title", f"{name} of {', '.join(ys)}" + ("" if name == "Scatter plot" else f" by {label}"), key=f"cc_title_{name}")
+    show_vals = st.toggle("Show the numbers on the chart", True, key="cc_vals")
+    palette = ["#6366F1", "#06B6D4", "#10B981", "#F59E0B", "#EF4444", "#EC4899", "#8B5CF6", "#14B8A6", "#F97316", "#84CC16"]
+    lab = data[label].tolist()
+    fig = go.Figure()
+    note = ""
+    if name in ("Pie chart", "Donut chart"):
+        y = data[ys[0]].fillna(0)
+        if (y < 0).any() or y.sum() <= 0:
+            st.warning("A pie chart needs positive values.")
+            return
+        fig.add_trace(go.Pie(labels=lab, values=y, hole=0.45 if name == "Donut chart" else 0, sort=False,
+                             textinfo="label+percent" if show_vals else "none", marker=dict(colors=palette * 10)))
+        if name == "Donut chart":
+            fig.add_annotation(text=f"Total<br><b>{_f(y.sum())}</b>", showarrow=False, font=dict(size=16))
+        tab = pd.DataFrame({label: lab, ys[0]: y, "Percent": (y / y.sum() * 100).round(2),
+                            "Angle (°)": (y / y.sum() * 360).round(1)})
+        with st.expander("📐 Working: percentage and angle of every slice", expanded=True):
+            st.dataframe(tab, hide_index=True, **WIDE)
+            st.caption(f"Total = {_f(y.sum())}. Angle = value ÷ {_f(y.sum())} × 360°. Check: the angles add up to "
+                       f"{_f(tab['Angle (°)'].sum(), 1)}°.")
+    elif name in ("Bar chart", "Horizontal bar chart"):
+        y = data[ys[0]]
+        h = name.startswith("Horizontal")
+        fig.add_trace(go.Bar(x=y if h else lab, y=lab if h else y, orientation="h" if h else "v",
+                             marker=dict(color=palette[:len(lab)] * 10, line=dict(color="#1E293B", width=1)),
+                             text=[_f(v) for v in y] if show_vals else None, textposition="outside"))
+        fig.update_layout(xaxis_title=ys[0] if h else label, yaxis_title=label if h else ys[0])
+    elif name in ("Grouped (multiple) bar chart", "Stacked bar chart"):
+        for i, c in enumerate(ys):
+            fig.add_trace(go.Bar(x=lab, y=data[c], name=c, marker_color=palette[i % len(palette)],
+                                 text=[_f(v) for v in data[c]] if show_vals else None,
+                                 textposition="inside" if name.startswith("Stacked") else "outside"))
+        fig.update_layout(barmode="stack" if name.startswith("Stacked") else "group", xaxis_title=label, yaxis_title="Value")
+    elif name in ("Line chart", "Area chart"):
+        for i, c in enumerate(ys):
+            fig.add_trace(go.Scatter(x=lab, y=data[c], name=c, mode="lines+markers+text" if show_vals else "lines+markers",
+                                     text=[_f(v) for v in data[c]] if show_vals else None, textposition="top center",
+                                     line=dict(color=palette[i % len(palette)], width=3),
+                                     stackgroup="one" if name == "Area chart" else None))
+        fig.update_layout(xaxis_title=label, yaxis_title="Value")
+    elif name == "Scatter plot":
+        d = data[[xcol, ycol]].dropna()
+        if len(d) < 2:
+            st.warning("A scatter plot needs at least two rows with both x and y.")
+            return
+        fig.add_trace(go.Scatter(x=d[xcol], y=d[ycol], mode="markers+text" if show_vals else "markers",
+                                 text=data.loc[d.index, label] if show_vals else None, textposition="top center",
+                                 marker=dict(size=12, color="#6366F1", line=dict(color="#1E293B", width=1)), name="data"))
+        if d[xcol].nunique() > 1:
+            b, a = np.polyfit(d[xcol], d[ycol], 1)
+            r = float(np.corrcoef(d[xcol], d[ycol])[0, 1])
+            xs = np.linspace(d[xcol].min(), d[xcol].max(), 50)
+            fig.add_trace(go.Scatter(x=xs, y=a + b * xs, mode="lines", line=dict(color="#EF4444", width=2, dash="dash"),
+                                     name=f"ŷ = {_f(a, 3)} + {_f(b, 3)}x"))
+            note = f"Correlation r = {_f(r, 3)} ({'strong' if abs(r) >= 0.7 else 'moderate' if abs(r) >= 0.4 else 'weak'} " \
+                   f"{'positive' if r > 0 else 'negative'}). Line of best fit: ŷ = {_f(a, 3)} + {_f(b, 3)}x."
+        fig.update_layout(xaxis_title=xcol, yaxis_title=ycol)
+    elif name in ("Histogram", "Frequency polygon"):
+        if hist_mode == "Raw values":
+            v = data[ys[0]].dropna()
+            if len(v) < 2:
+                st.warning("Type at least two values.")
+                return
+            k = st.slider("Number of classes", 2, 20, int(np.ceil(1 + 3.322 * np.log10(len(v)))), key="cc_bins")
+            counts, edges = np.histogram(v, bins=k)
+        else:
+            parsed = [_nums(re.sub(r"(\d)\s*(?:-|–|to)\s*(\d)", r"\1 \2", str(l_))) for l_ in lab]
+            if not all(len(p_) >= 2 for p_ in parsed):
+                st.warning("For classes + frequencies, write each label as a class, like 10-20 (or choose 'Raw values').")
+                return
+            lo = np.array([p_[0] for p_ in parsed])
+            up = np.array([p_[1] for p_ in parsed])
+            gap = max([lo[i + 1] - up[i] for i in range(len(lo) - 1)] + [0])
+            edges = np.r_[lo - gap / 2, up[-1] + gap / 2]
+            counts = data[ys[0]].fillna(0).to_numpy()
+            if np.any(np.diff(edges) <= 0):
+                st.warning("Put the classes in increasing order.")
+                return
+        mids = (edges[:-1] + edges[1:]) / 2
+        w = np.diff(edges)
+        if name == "Histogram":
+            fig.add_trace(go.Bar(x=mids, y=counts, width=w, marker=dict(color="#818CF8", line=dict(color="#312E81", width=1.5)),
+                                 text=[_f(c) for c in counts] if show_vals else None, textposition="outside", name="frequency"))
+            fig.update_xaxes(tickvals=list(edges), ticktext=[_f(e, 2) for e in edges])
+        else:
+            fig.add_trace(go.Scatter(x=np.r_[mids[0] - w[0], mids, mids[-1] + w[-1]], y=np.r_[0, counts, 0],
+                                     mode="lines+markers+text" if show_vals else "lines+markers",
+                                     text=[""] + [_f(c) for c in counts] + [""] if show_vals else None, textposition="top center",
+                                     line=dict(color="#DC2626", width=3), name="frequency polygon"))
+        fig.update_layout(xaxis_title="Class boundaries" if name == "Histogram" else "Class midpoints", yaxis_title="Frequency", bargap=0)
+        with st.expander("📋 Frequency table used", expanded=False):
+            st.dataframe(pd.DataFrame({"Class": [f"{_f(a, 2)} – {_f(b, 2)}" for a, b in zip(edges[:-1], edges[1:])],
+                                       "Midpoint": mids, "Frequency f": counts}), hide_index=True, **WIDE)
+    elif name == "Box plot":
+        for i, c in enumerate(ys):
+            fig.add_trace(go.Box(y=data[c].dropna(), name=c, marker_color=palette[i % len(palette)], boxmean=True, boxpoints="all"))
+        fig.update_layout(yaxis_title="Value")
+        q = {c: data[c].dropna().quantile([0, .25, .5, .75, 1]).round(3).tolist() for c in ys}
+        note = " · ".join(f"{c}: min {_f(v[0])}, Q1 {_f(v[1])}, median {_f(v[2])}, Q3 {_f(v[3])}, max {_f(v[4])}" for c, v in q.items())
+    fig.update_layout(title=title, template="plotly_white", height=470, margin=dict(l=40, r=20, t=70, b=40),
+                      legend=dict(orientation="h", y=-0.15))
+    st.plotly_chart(fig, **WIDE)
+    if note:
+        st.info(note)
+    st.caption("📷 To save the chart as a picture: hover over it and click the camera icon (top right of the chart).")
+    how_to([CC_HOW[name]])
+
+
 def charts_section(df: pd.DataFrame, num: list, cat: list) -> None:
+    src = st.radio("Data for the chart", ["📂 Use the data above", "✍️ Make my own table (choose rows & columns)"],
+                   horizontal=True, key="chart_src")
+    if src.startswith("✍️"):
+        custom_chart_builder()
+        return
     kinds = ["📊 Histogram", "📉 Frequency polygon", "📈 Ogive (cumulative frequency)", "📶 Bar chart",
              "🥧 Pie chart", "📦 Box plot", "🔵 Scatter + regression line"]
     kind = st.radio("Chart", kinds, horizontal=True, key="chart_kind")
@@ -5609,6 +5854,22 @@ def stem_and_leaf(xs) -> str:
         "\n\nKey: 5 | 2 means 52"
 
 
+def closing_credit():
+    """A centred credit box for the last page of every PDF."""
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.platypus import Paragraph, Spacer, Table, TableStyle, KeepTogether
+    REG, BOLD, _ = _pdf_fonts()
+    t = Table([[Paragraph(f"<font name='{BOLD}'>{BRAND_CLOSING}</font>",
+                          ParagraphStyle("cc", fontName=REG, fontSize=10, leading=14, alignment=TA_CENTER,
+                                         textColor=colors.HexColor("#3730A3")))]])
+    t.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor("#A5B4FC")),
+                           ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EEF2FF")),
+                           ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
+    return [Spacer(1, 14), KeepTogether([t])]
+
+
 def desc_graph_pngs(res: dict, title: str) -> list:
     """Two print-quality charts for the PDF (matplotlib): histogram/bar chart with mean-median-mode, and ogive + box plot."""
     import matplotlib
@@ -5767,6 +6028,7 @@ def build_desc_pdf(res: dict, title: str) -> bytes:
                                           S_("wv", 9, leftIndent=12, bulletIndent=2, autoLeading="max"), bulletText="•"))
             part.append(Paragraph(esc(s["meaning"]), S_("m", 9.5, textColor=colors.HexColor("#334155"))))
             story.append(KeepTogether(part + [Spacer(1, 6)]))
+    story += closing_credit()
     try:
         doc.build(story, onFirstPage=footer, onLaterPages=footer)
     finally:
@@ -8199,6 +8461,7 @@ def build_guide_pdf(pack: dict) -> bytes:
             if b:
                 story.append(b)
             story.append(Spacer(1, 4))
+    story += closing_credit()
     try:
         doc.build(story, onFirstPage=footer, onLaterPages=footer)
     finally:
@@ -8642,6 +8905,9 @@ def build_assessment_docx(h: dict, a: dict, kind: str, number: int, key: bool) -
             run(p, f"Q{i}.  ", bold=True)
             run(p, q["answer"] or "—", size=11)
 
+    p = para(before=16, after=0)
+    p.alignment = 1
+    run(p, BRAND_CLOSING, bold=True, size=10)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -8800,6 +9066,7 @@ def build_assessment_pdf(h: dict, a: dict, kind: str, number: int, key: bool) ->
         canvas.drawCentredString(A4[0] / 2, 0.8 * cm, f"{BRAND_FOOTER}  ·  Page {doc_.page}")
         canvas.restoreState()
 
+    story += closing_credit()
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
 
